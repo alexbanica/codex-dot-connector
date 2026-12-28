@@ -74,9 +74,9 @@ Docker host for the Raspberry Pi 5 target. The workflow definitions are in
 
 Pull requests to `main` and pushes to `main` run Python 3.13 tests and compile
 checks. A tag push first runs those same checks on the tagged revision, then can
-publish `forgejo.alexlab.nl/alexlab/codex-dot-connector:<git-tag>` for both
-supported platforms. Tags must begin with an ASCII alphanumeric and may contain
-up to 127 further ASCII alphanumerics, underscores, dots or hyphens. The
+publish `forgejo.alexlab.nl/alexlab/codex-dot-connector:<git-tag>` for
+`linux/arm64`. Tags must begin with an ASCII alphanumeric and may contain up
+to 127 further ASCII alphanumerics, underscores, dots or hyphens. The
 publication job reads `FORGEJO_REGISTRY_USERNAME` and
 `FORGEJO_REGISTRY_TOKEN` only for registry login.
 

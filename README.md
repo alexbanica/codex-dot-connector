@@ -132,8 +132,7 @@ Python 3.13 on pull requests targeting `main` and pushes to `main`. Tag pushes
 run the same validation for that tagged revision before the publication job.
 Tags must start with an ASCII letter or digit and contain at most 128 ASCII
 letters, digits, underscores, dots or hyphens. A valid tag publishes only
-`forgejo.alexlab.nl/alexlab/codex-dot-connector:<git-tag>` as a multi-platform
-image for `linux/amd64` and `linux/arm64`.
+`forgejo.alexlab.nl/alexlab/codex-dot-connector:<git-tag>` for `linux/arm64`.
 
 The publication workflow needs repository secrets `FORGEJO_REGISTRY_USERNAME`
 and `FORGEJO_REGISTRY_TOKEN`. The workflow uses them only for the Forgejo
