@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from connector.store import ControllerLock, Store, StoreError
+from connector.adapters.store import ControllerLock, Store, StoreError
 
 
 class StoreTests(unittest.TestCase):
@@ -39,10 +39,10 @@ class StoreTests(unittest.TestCase):
             store.set_state("job-a", "succeeded", result_code="done")
         with store.transaction():
             store.set_state("job-a", "running")
-        self.assertEqual(store.get_job("job-a")["state"], "succeeded")
+        self.assertEqual(store.get_job("job-a").state, "succeeded")
         store.close()
         reopened = Store(self.path)
-        self.assertEqual(reopened.get_issue_job(7, 11)["state"], "succeeded")
+        self.assertEqual(reopened.get_issue_job(7, 11).state, "succeeded")
         reopened.close()
 
     def test_configuration_binding_rejects_identity_changes(self):
@@ -65,7 +65,7 @@ class StoreTests(unittest.TestCase):
             store.enqueue("event-a", "job-a", 11, "different")
         events = store.pending_events()
         self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["body"], "status")
+        self.assertEqual(events[0].body, "status")
         store.mark_delivered("event-a")
         self.assertEqual(store.pending_events(), [])
         store.close()

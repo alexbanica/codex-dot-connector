@@ -3,7 +3,7 @@ import unittest
 import urllib.error
 from unittest.mock import Mock, patch
 
-from connector.github import GitHubClient, GitHubError
+from connector.adapters.github import GitHubClient, GitHubError
 
 
 class Response:
@@ -28,7 +28,7 @@ class GitHubAPITests(unittest.TestCase):
         opener = Mock()
         opener.open.side_effect = [Response({"id": 17, "private": True, "visibility": "private"}),
                                    Response({"id": "17", "private": 1})]
-        with patch("connector.github.urllib.request.build_opener", return_value=opener):
+        with patch("connector.adapters.github.urllib.request.build_opener", return_value=opener):
             self.assertEqual(self.client.repository_visibility(), (17, True))
             with self.assertRaises(GitHubError):
                 self.client.repository_visibility()
@@ -45,7 +45,7 @@ class GitHubAPITests(unittest.TestCase):
         opener = Mock()
         error = urllib.error.HTTPError("https://api.github.com", 503, "down", {}, None)
         opener.open.side_effect = error
-        with patch("connector.github.urllib.request.build_opener", return_value=opener):
+        with patch("connector.adapters.github.urllib.request.build_opener", return_value=opener):
             with self.assertRaises(GitHubError):
                 self.client.create_comment(12, "status")
         self.assertEqual(opener.open.call_count, 1)
@@ -55,7 +55,7 @@ class GitHubAPITests(unittest.TestCase):
         error = urllib.error.HTTPError("https://api.github.com", 302, "redirect",
                                        {"Location": "https://attacker.invalid/collect"}, None)
         opener.open.side_effect = error
-        with patch("connector.github.urllib.request.build_opener", return_value=opener):
+        with patch("connector.adapters.github.urllib.request.build_opener", return_value=opener):
             with self.assertRaises(GitHubError):
                 self.client.create_comment(12, "status")
         self.assertEqual(opener.open.call_count, 1)

@@ -8,7 +8,8 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any
+from ..domain.lifecycle import JobClaim, PendingEvent
+from .records import claimed_job
 
 
 class StoreError(RuntimeError):
@@ -90,15 +91,15 @@ class Store:
     def transaction(self):
         return _Transaction(self.connection)
 
-    def get_job(self, job_id: str) -> dict[str, Any] | None:
+    def get_job(self, job_id: str) -> JobClaim | None:
         row = self.connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-        return None if row is None else dict(row)
+        return None if row is None else claimed_job(row)
 
-    def get_issue_job(self, repository_id: int, issue_number: int) -> dict[str, Any] | None:
+    def get_issue_job(self, repository_id: int, issue_number: int) -> JobClaim | None:
         row = self.connection.execute(
             "SELECT * FROM jobs WHERE repository_id=? AND issue_number=?", (repository_id, issue_number)
         ).fetchone()
-        return None if row is None else dict(row)
+        return None if row is None else claimed_job(row)
 
     def insert_job(self, job_id: str, repository_id: int, issue_number: int, state: str,
                    reason: str | None = None) -> bool:
@@ -138,8 +139,8 @@ class Store:
             (event_id, job_id, issue_number, body, _timestamp()),
         )
 
-    def pending_events(self) -> list[dict[str, Any]]:
-        return [dict(row) for row in self.connection.execute(
+    def pending_events(self) -> list[PendingEvent]:
+        return [PendingEvent(row["event_id"], row["issue_number"], row["body"]) for row in self.connection.execute(
             "SELECT * FROM outbox WHERE delivered_at IS NULL ORDER BY rowid"
         )]
 
@@ -164,8 +165,8 @@ class Store:
         elif row[0] != value:
             raise StoreError("connector identity configuration differs from initialized ledger")
 
-    def jobs_needing_reconciliation(self) -> list[dict[str, Any]]:
-        return [dict(row) for row in self.connection.execute(
+    def jobs_needing_reconciliation(self) -> list[JobClaim]:
+        return [claimed_job(row) for row in self.connection.execute(
             "SELECT * FROM jobs WHERE state IN ('accepted','running')"
         )]
 

@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from connector import ipc
-from connector.app_server import AppServer
-from connector.protocol import PROBE_MARKER
+from connector.adapters import ipc
+from connector.adapters.app_server import AppServer
+from connector.adapters.protocol import PROBE_MARKER
 from connector.worker import Worker, _write_response
 
 
@@ -38,7 +38,7 @@ class IPCClientTests(unittest.TestCase):
                 pass
 
         connection = FakeConnection()
-        with patch("connector.ipc.socket.socket", return_value=connection):
+        with patch("connector.adapters.ipc.socket.socket", return_value=connection):
             result = ipc.call("/worker.sock", "ready", {}, timeout=1)
         self.assertEqual(result, {"ready": True})
         length = struct.unpack("!I", connection.sent[:4])[0]
@@ -68,7 +68,7 @@ class IPCClientTests(unittest.TestCase):
                 return b""
 
         for connection in (TimedOutConnection(), ClosedConnection()):
-            with patch("connector.ipc.socket.socket", return_value=connection):
+            with patch("connector.adapters.ipc.socket.socket", return_value=connection):
                 with self.assertRaises(ipc.IPCError):
                     ipc.call("/worker.sock", "ready", {}, timeout=0.02)
 

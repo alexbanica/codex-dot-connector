@@ -7,12 +7,16 @@ import socket
 import struct
 from typing import Any
 
+from ..application.ports import WorkerUnavailable
+from ..domain.lifecycle import Inspection
+from .protocol import valid_execution_id
+
 
 MAX_MESSAGE_BYTES = 64 * 1024
 _HEADER = struct.Struct("!I")
 
 
-class IPCError(RuntimeError):
+class IPCError(WorkerUnavailable):
     """The worker did not return a valid response to an IPC request."""
 
 
@@ -76,3 +80,53 @@ def call(
     if isinstance(error, str) and error in {"invalid_request", "worker_unavailable", "operation_failed"}:
         raise IPCError(error)
     raise IPCError("worker returned an invalid response")
+
+
+class SocketWorker:
+    """Translate worker operations and inspection replies at the IPC boundary."""
+
+    def __init__(self, socket_path: str, request_timeout: float) -> None:
+        self.socket_path = socket_path
+        self.request_timeout = request_timeout
+
+    def ready(self) -> bool:
+        try:
+            return call(self.socket_path, "ready", {}, timeout=self.request_timeout).get("ready") is True
+        except IPCError:
+            return False
+
+    def create_thread(self) -> str:
+        response = call(self.socket_path, "create_thread", {}, timeout=self.request_timeout)
+        return _required_id(response, "thread_id")
+
+    def dispatch(self, thread_id: str) -> str:
+        response = call(self.socket_path, "dispatch", {"thread_id": thread_id}, timeout=self.request_timeout)
+        return _required_id(response, "turn_id")
+
+    def inspect(self, thread_id: str, turn_id: str | None, timeout: float) -> Inspection:
+        response = call(
+            self.socket_path, "inspect", {"thread_id": thread_id, "turn_id": turn_id},
+            timeout=min(self.request_timeout, timeout),
+        )
+        state = response.get("state")
+        candidate = response.get("turn_id")
+        if candidate is not None and (
+            not isinstance(candidate, str) or not valid_execution_id(candidate)
+            or (turn_id is not None and candidate != turn_id)
+        ):
+            return Inspection("ambiguous")
+        reason = response.get("reason")
+        return Inspection(
+            state if isinstance(state, str) else "",
+            candidate,
+            response.get("completed") is True,
+            response.get("marker_verified") is True,
+            reason if isinstance(reason, str) else None,
+        )
+
+
+def _required_id(response: dict[str, Any], key: str) -> str:
+    value = response.get(key)
+    if not isinstance(value, str) or not valid_execution_id(value):
+        raise ValueError(f"worker response omitted {key}")
+    return value

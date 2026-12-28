@@ -5,11 +5,13 @@ import json
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from connector import controller, protocol
+from connector import controller
+from connector.adapters import protocol
 from connector.config import ControllerConfig
 
 
@@ -20,6 +22,7 @@ class QueueFixture:
         self.job_id = job_id
         self.stop = stop
         self.comments = {config.heartbeat_issue: [], 10: []}
+        self.heartbeats = []
         self.stop_on_poll = False
         self.request_count = 0
 
@@ -49,6 +52,8 @@ class QueueFixture:
             comment = next(c for comments in self.comments.values() for c in comments
                            if c["id"] == comment_id)
             comment["body"] = json.loads(request.data)["body"]
+            if comment in self.comments[self.config.heartbeat_issue]:
+                self.heartbeats.append(json.loads(comment["body"]))
             return self.response(comment)
         for issue_number, comments in self.comments.items():
             if path != f"{base}/issues/{issue_number}/comments":
@@ -63,6 +68,8 @@ class QueueFixture:
                     "body": body,
                 }
                 comments.append(comment)
+                if issue_number == self.config.heartbeat_issue:
+                    self.heartbeats.append(json.loads(body))
                 if json.loads(body).get("state") == "succeeded":
                     self.stop.set()
                 return self.response(comment)
@@ -107,8 +114,8 @@ class IntegrationTests(unittest.TestCase):
             raise AssertionError(f"unhandled worker operation: {operation}")
 
         controller.initialize(config)
-        with patch("connector.github.urllib.request.build_opener", return_value=fixture), \
-                patch("connector.controller.ipc.call", side_effect=worker):
+        with patch("connector.adapters.github.urllib.request.build_opener", return_value=fixture), \
+                patch("connector.adapters.ipc.call", side_effect=worker):
             controller.run(config, fixture.token, stop)
             stop.clear()
             fixture.stop_on_poll = True
@@ -123,4 +130,12 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(terminal["result_code"], protocol.PROBE_MARKER)
         self.assertNotIn(fixture.token, repr(fixture.comments))
         self.assertEqual(operations.count("dispatch"), 1)
-        self.assertEqual(len(fixture.comments[1]), 1)
+        self.assertEqual(len(fixture.comments[config.heartbeat_issue]), 1)
+        self.assertEqual([heartbeat["busy"] for heartbeat in fixture.heartbeats], [False, True, False])
+        for heartbeat in fixture.heartbeats:
+            self.assertEqual(set(heartbeat), {"protocol", "timestamp", "ready", "busy"})
+            self.assertEqual(heartbeat["protocol"], "codex-dot-connector-heartbeat-v1")
+            self.assertIs(heartbeat["ready"], True)
+            self.assertIs(type(heartbeat["busy"]), bool)
+            self.assertTrue(heartbeat["timestamp"].endswith("Z"))
+            self.assertEqual(datetime.fromisoformat(heartbeat["timestamp"]).utcoffset(), timedelta(0))

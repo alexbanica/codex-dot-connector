@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .app_server import AppServer, AppServerError
+from .adapters.app_server import AppServer, AppServerError
 
 
 MAX_MESSAGE_BYTES = 64 * 1024
