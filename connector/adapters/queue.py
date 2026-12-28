@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Any
 
+from ..config import ControllerConfig
 from . import protocol
 from .github import GitHubClient, GitHubError
 from ..domain.lifecycle import IssueCandidate, StatusEvent
@@ -64,16 +65,19 @@ class GitHubQueue:
         self._require_private()
         comments = self.client.comments(self.config.heartbeat_issue)
         for comment in comments:
-            envelope = _owned_envelope(comment, self.config.reporter_user_id)
+            envelope = _owned_envelope(comment, self.config)
             if envelope is not None and envelope.get("protocol") == _HEARTBEAT_MARKER:
                 comment_id = comment.get("id")
                 if type(comment_id) is int and comment_id > 0:
                     self._require_private()
-                    self.client.update_comment(comment_id, body)
+                    updated = self.client.update_comment(comment_id, body)
+                    if (self.config.shares_reporter_identity
+                            and _owned_envelope(updated, self.config) != json.loads(body)):
+                        raise QueueError("heartbeat update did not verify as a reporter comment")
                     return
         self._require_private()
         created = self.client.create_comment(self.config.heartbeat_issue, body)
-        if _owned_envelope(created, self.config.reporter_user_id) != json.loads(body):
+        if _owned_envelope(created, self.config) != json.loads(body):
             raise QueueError("heartbeat was not authored by configured reporter")
 
     def deliver(self, issue_number: int, body: str) -> bool:
@@ -82,13 +86,13 @@ class GitHubQueue:
         try:
             comments = self.client.comments(issue_number)
             if any(
-                _owned_envelope(comment, self.config.reporter_user_id) == expected
+                _owned_envelope(comment, self.config) == expected
                 for comment in comments
             ):
                 return True
             self._require_private()
             created = self.client.create_comment(issue_number, body)
-            return _owned_envelope(created, self.config.reporter_user_id) == expected
+            return _owned_envelope(created, self.config) == expected
         except GitHubError as error:
             if error.status in {404, 410, 422}:
                 return False
@@ -117,10 +121,12 @@ def encode_status(event: StatusEvent, event_id: str) -> str:
     return protocol.serialize_status(envelope)
 
 
-def _owned_envelope(comment: dict[str, Any], reporter_id: int) -> dict[str, Any] | None:
+def _owned_envelope(comment: dict[str, Any], config: ControllerConfig) -> dict[str, Any] | None:
     author = comment.get("user")
     author_id = author.get("id") if isinstance(author, dict) else None
-    if type(author_id) is not int or author_id != reporter_id:
+    if type(author_id) is not int or author_id != config.reporter_user_id:
+        return None
+    if config.shares_reporter_identity and comment.get("performed_via_github_app") is not None:
         return None
     body = comment.get("body")
     if not isinstance(body, str) or len(body) > 4096:

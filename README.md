@@ -10,7 +10,7 @@ See [Protocol V1](docs/protocol-v1.md) for request and result formats.
 1. Create a dedicated private repository and open a heartbeat issue. Record the
    numeric repository ID and heartbeat issue number. Use a fresh project name
    and queue for each independent deployment.
-2. Provision a dedicated reporter identity and a credential scoped to that
+2. Provision a reporter identity and a PAT scoped to that
    repository with Issues read/write and the metadata read access needed to
    verify repository identity and visibility. Record the reporter's numeric
    GitHub user ID. Keep the token in a private local file.
@@ -22,7 +22,11 @@ See [Protocol V1](docs/protocol-v1.md) for request and result formats.
    `performed_via_github_app.id`. Configure those values for
    the actual writer. Principals shared by multiple integrations share queue
    authority. Use a dedicated writer where supported. Verify comment retrieval
-   from the Dot before relying on it for acceptance.
+   from the Dot before relying on it for acceptance. If the writer and reporter
+   share a GitHub user, set a nonempty `allowed_app_ids` list for the request
+   writer. Requests then require both allowlisted IDs. The Dot should accept
+   reporter comments only from that user with absent or null
+   `performed_via_github_app` metadata.
 4. Copy `config.example.toml` to `local/config.toml` and replace the fictional
    IDs privately. Keep the configuration and credential readable by the
    controller's container UID 12001. With rootful Docker and no user namespace

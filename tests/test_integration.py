@@ -7,11 +7,12 @@ import threading
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from connector import controller
 from connector.adapters import protocol
+from connector.adapters.queue import GitHubQueue, QueueError
 from connector.config import ControllerConfig
 
 
@@ -46,6 +47,10 @@ class QueueFixture:
                 "number": 10, "state": "open", "title": protocol.REQUEST_TITLE_PREFIX + " test",
                 "user": {"id": next(iter(self.config.allowed_user_ids))},
                 "body": json.dumps({"version": 1, "job_id": self.job_id, "kind": "probe"}),
+                "performed_via_github_app": (
+                    {"id": next(iter(self.config.allowed_app_ids))}
+                    if self.config.allowed_app_ids else None
+                ),
             }])
         if path.startswith(base + "/issues/comments/") and request.get_method() == "PATCH":
             comment_id = int(path.rsplit("/", 1)[-1])
@@ -86,10 +91,16 @@ class IntegrationTests(unittest.TestCase):
             with self.subTest(repository_id=number), tempfile.TemporaryDirectory() as directory:
                 self.exercise_queue(number, Path(directory))
 
-    def exercise_queue(self, number, directory):
+    def test_shared_reporter_queue_and_completed_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.exercise_queue(603, Path(directory), shared_reporter=True)
+
+    def exercise_queue(self, number, directory, shared_reporter=False):
         config = ControllerConfig(
             "fictional-team", f"fixture-{number}", number, 1, number + 1,
-            frozenset({number + 2}), state_dir=directory, poll_seconds=0,
+            frozenset({number + 1 if shared_reporter else number + 2}),
+            frozenset({number + 3}) if shared_reporter else None,
+            state_dir=directory, poll_seconds=0,
         )
         stop = threading.Event()
         fixture = QueueFixture(config, f"fixture-canary-{number}",
@@ -139,3 +150,65 @@ class IntegrationTests(unittest.TestCase):
             self.assertIs(type(heartbeat["busy"]), bool)
             self.assertTrue(heartbeat["timestamp"].endswith("Z"))
             self.assertEqual(datetime.fromisoformat(heartbeat["timestamp"]).utcoffset(), timedelta(0))
+
+
+class SharedReporterProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.config = ControllerConfig("team", "queue", 1, 2, 42,
+                                       frozenset({42}), frozenset({9}))
+        self.client = Mock()
+        self.client.repository_visibility.return_value = (1, True)
+        self.queue = GitHubQueue(self.client, self.config)
+
+    def test_requests_require_both_attributions(self):
+        issue = {
+            "number": 10, "state": "open", "title": protocol.REQUEST_TITLE_PREFIX + " test",
+            "user": {"id": 42},
+            "body": '{"version":1,"job_id":"01234567-89ab-4cde-8fab-0123456789ab","kind":"probe"}',
+        }
+        for metadata, reason in (
+            ({}, "unauthorized_app"),
+            ({"performed_via_github_app": None}, "unauthorized_app"),
+            ({"performed_via_github_app": {"id": 10}}, "unauthorized_app"),
+            ({"performed_via_github_app": {"id": "9"}}, "unauthorized_app"),
+            ({"performed_via_github_app": {"id": 9}, "user": {"id": 43}}, "unauthorized_author"),
+            ({"performed_via_github_app": {"id": 9}}, None),
+        ):
+            with self.subTest(metadata=metadata):
+                self.client.open_issues.return_value = [issue | metadata]
+                candidate, = self.queue.candidates()
+                self.assertEqual(candidate.rejection_reason, reason)
+
+    def test_reporter_comments_require_direct_attribution_and_matching_user(self):
+        body = '{"event_id":"fixture"}'
+        direct = {"body": body, "user": {"id": 42}, "performed_via_github_app": None}
+        for comment in (
+            direct | {"performed_via_github_app": {"id": 9}},
+            direct | {"performed_via_github_app": {"id": 10}},
+            direct | {"performed_via_github_app": {}},
+            direct | {"user": {"id": 43}},
+        ):
+            with self.subTest(comment=comment):
+                self.client.create_comment.reset_mock()
+                self.client.comments.return_value = [comment]
+                self.client.create_comment.return_value = comment
+                self.assertFalse(self.queue.deliver(10, body))
+                self.client.create_comment.assert_called_once_with(10, body)
+        self.client.comments.return_value = [direct]
+        self.client.create_comment.reset_mock()
+        self.assertTrue(self.queue.deliver(10, body))
+        self.client.create_comment.assert_not_called()
+
+    def test_app_attributed_heartbeat_is_not_reused(self):
+        def app_comment(body):
+            return {"id": 1, "user": {"id": 42}, "body": body,
+                    "performed_via_github_app": {"id": 9}}
+
+        self.client.comments.return_value = [
+            app_comment('{"protocol":"codex-dot-connector-heartbeat-v1"}')
+        ]
+        self.client.create_comment.side_effect = lambda _issue, body: app_comment(body)
+        with self.assertRaisesRegex(QueueError, "heartbeat was not authored"):
+            self.queue.heartbeat(ready=True, busy=False)
+        self.client.update_comment.assert_not_called()
+        self.client.create_comment.assert_called_once()

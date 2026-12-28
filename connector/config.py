@@ -22,6 +22,16 @@ class ControllerConfig:
     reconcile_seconds: int = 60
     shutdown_seconds: int = 30
 
+    @property
+    def shares_reporter_identity(self) -> bool:
+        return self.reporter_user_id in self.allowed_user_ids
+
+    def __post_init__(self) -> None:
+        if self.shares_reporter_identity and (
+            not self.allowed_app_ids or not all(map(_positive_id, self.allowed_app_ids))
+        ):
+            raise ValueError("invalid_config")
+
 
 def _positive_id(value):
     return type(value) is int and 0 < value < 2**63
@@ -58,8 +68,6 @@ def load_controller_config(path="/etc/connector/config.toml"):
     if not all(_positive_id(raw[key]) for key in identifiers):
         raise ValueError("invalid_config")
     raw["allowed_user_ids"] = _ids(raw["allowed_user_ids"])
-    if raw["reporter_user_id"] in raw["allowed_user_ids"]:
-        raise ValueError("invalid_config")
     if "allowed_app_ids" in raw:
         raw["allowed_app_ids"] = _ids(raw["allowed_app_ids"])
     for key, (minimum, maximum) in limits.items():

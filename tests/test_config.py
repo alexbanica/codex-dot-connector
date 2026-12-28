@@ -35,6 +35,22 @@ class ConfigTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "invalid_config"):
                         load_controller_config(config)
 
+    def test_shared_reporter_requires_valid_app_allowlist(self):
+        raw = EXAMPLE.read_text().replace("420003", "420002")
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.toml"
+            for ids in ("[]", "[false]", "[0]", "[420004, 420004]", "[420004]"):
+                with self.subTest(ids=ids):
+                    config.write_text(raw.replace("# allowed_app_ids = [420004]",
+                                                  f"allowed_app_ids = {ids}"))
+                    if ids == "[420004]":
+                        shared = load_controller_config(config)
+                        self.assertTrue(shared.shares_reporter_identity)
+                        self.assertEqual(shared.allowed_app_ids, {420004})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "invalid_config"):
+                            load_controller_config(config)
+
     def test_secret_file_rejects_empty_multiline_and_oversized_content(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "token"

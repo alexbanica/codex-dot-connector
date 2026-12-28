@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,6 +13,7 @@ from connector.adapters.queue import GitHubQueue, encode_status
 from connector.adapters import ipc
 from connector.adapters.github import GitHubError
 from connector.adapters.store import Store
+from connector.config import ControllerConfig
 
 
 class ControllerTests(unittest.TestCase):
@@ -20,7 +22,7 @@ class ControllerTests(unittest.TestCase):
         self.path = Path(self.temporary.name) / "connector.sqlite3"
         Store.initialize(self.path)
         self.store = Store(self.path)
-        self.config = SimpleNamespace(
+        self.config = ControllerConfig(
             owner="owner", repository="repo", repository_id=7,
             allowed_user_ids=frozenset({21}), allowed_app_ids=None,
             socket_path=Path("/tmp/worker.sock"), request_timeout=1,
@@ -165,7 +167,7 @@ class ControllerTests(unittest.TestCase):
             self.store.insert_job(job_id, 7, 11, "running")
             self.store.set_thread(job_id, "thread-saved")
             self.store.begin_dispatch(job_id)
-        self.config.reconcile_seconds = 3
+        self.config = replace(self.config, reconcile_seconds=3)
         calls = []
 
         def inspect(socket_path, operation, payload, timeout):
@@ -339,8 +341,7 @@ class ControllerTests(unittest.TestCase):
             self.store.set_thread(job_id, "thread-saved")
             self.store.begin_dispatch(job_id)
         stop = threading.Event()
-        self.config.reconcile_seconds = 30
-        self.config.shutdown_seconds = 0
+        self.config = replace(self.config, reconcile_seconds=30, shutdown_seconds=0)
 
         def inspect(socket_path, operation, payload, timeout):
             self.assertEqual(operation, "inspect")

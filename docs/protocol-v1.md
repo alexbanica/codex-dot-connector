@@ -2,7 +2,7 @@
 
 ## Request
 
-The configured repository must be private and its numeric ID must match configuration before polling or reporting. An open issue is a candidate only when its title begins with `codex-dot-probe:`. The service checks that the issue is not a pull request and compares the numeric `user.id` returned by GitHub with the configured author ID allowlist. A deployment may also require the numeric ID in `performed_via_github_app` to match its configured app ID allowlist. These IDs identify the GitHub principals reported by the API. The configured reporter ID must be separate from the allowed request-author IDs.
+The configured repository must be private and its numeric ID must match configuration before polling or reporting. An open issue is a candidate only when its title begins with `codex-dot-probe:`. The service checks that the issue is not a pull request and compares the numeric `user.id` returned by GitHub with the configured author ID allowlist. A deployment may also require the numeric ID in `performed_via_github_app` to match its configured app ID allowlist. These IDs identify the GitHub principals reported by the API. Without an app allowlist, the reporter ID must be outside the request-author allowlist. If the reporter ID is also an allowed request author, configuration requires a nonempty `allowed_app_ids` list. Every request in that configuration must match both allowlists. This rejects ordinary manually opened issues, including those from the shared user.
 
 The complete issue body is UTF-8 JSON no larger than 4096 bytes. It has exactly the three fields shown below.
 
@@ -14,7 +14,7 @@ The complete issue body is UTF-8 JSON no larger than 4096 bytes. It has exactly 
 
 ## Status
 
-Status is posted as a comment by the configured reporter principal. A consumer verifies the comment author and correlates the comment's issue location with its job ID. Each event is a version 1 JSON envelope with producer `codex-dot-connector-v1`, UTC timestamp, stable UUIDv4 `event_id`, state and evidence code list. It may also contain a validated job ID, thread ID, turn ID, result code and bounded reason code. Retries reuse the same event ID and payload.
+Status is posted as a comment by the configured reporter principal. In shared-user mode, configure the controller with a PAT for the shared user. The controller checks the authenticated user and verifies that status and heartbeat comments have the reporter's numeric `user.id` and no GitHub App attribution (the field is absent or null). A consumer verifies the comment author, also checks for absent or null app attribution in shared-user mode, and correlates the comment's issue location with its job ID. Each event is a version 1 JSON envelope with producer `codex-dot-connector-v1`, UTC timestamp, stable UUIDv4 `event_id`, state and evidence code list. It may also contain a validated job ID, thread ID, turn ID, result code and bounded reason code. Retries reuse the same event ID and payload.
 
 States are `accepted`, `running`, `succeeded`, `failed`, `rejected` and `indeterminate`. Result codes are `CODEX_DOT_PROBE_OK`, `execution_failed`, `execution_indeterminate` and `request_rejected`. Evidence codes are `app_server_completed`, `marker_verified` and `turn_id_recorded`. Events include only fields that are known. A rejection or execution failure may carry a bounded `reason_code` and never repeats submitted text. Events do not include prompts, model output, raw logs, protocol transcripts, hostnames, network details, workspace paths, private configuration or credentials.
 
