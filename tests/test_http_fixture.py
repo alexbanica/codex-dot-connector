@@ -5,7 +5,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from connector.github import GitHubClient, GitHubError
+from connector.adapters.github import GitHubClient, GitHubError
 
 
 class FixtureHandler(BaseHTTPRequestHandler):

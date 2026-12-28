@@ -4,3 +4,5 @@ __pycache__/
 config.toml
 local/
 *.sqlite*
+
+/specs/

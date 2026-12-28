@@ -35,18 +35,25 @@ See [Protocol V1](docs/protocol-v1.md) for request and result formats.
 Use a designated native Linux ARM64 Docker host for the Raspberry Pi 5
 deployment. Confirm host identity, `uname -m`, Docker context and server
 architecture before building. Run the following in a private operator terminal
-with paths to the prepared local files.
+from the repository root. The bind mount sources must be absolute paths. Keep
+the existing explicit Compose project name when operating an existing deployment
+so its named volumes remain attached.
 
 ```sh
-export CONNECTOR_CONFIG="$PWD/local/config.toml"
-export GITHUB_TOKEN_FILE="$PWD/local/github-token"
+export CONNECTOR_CONFIG="$(realpath local/config.toml)"
+export GITHUB_TOKEN_FILE="$(realpath local/github-token)"
+# Keep this exact value if the existing deployment already uses it.
 export COMPOSE_PROJECT_NAME=codex-dot-test
-docker compose config --quiet
-docker compose build
-docker compose run --rm login
-docker compose run --rm --no-deps controller python -m connector initialize
-docker compose up -d
+docker compose -f docker/compose.yaml config --quiet
+docker compose -f docker/compose.yaml build
+docker compose -f docker/compose.yaml run --rm login
+docker compose -f docker/compose.yaml run --rm --no-deps controller python -m connector initialize
+docker compose -f docker/compose.yaml up -d
 ```
+
+The Compose file is `docker/compose.yaml`, the Dockerfile is
+`docker/Dockerfile`, and the repository root is the build context. The image
+supports `linux/amd64` and `linux/arm64`. Build natively for the Raspberry Pi 5 on an ARM64 host.
 
 The worker uses a fresh, dedicated Codex home volume at `/var/lib/codex`.
 It refuses to start app-server when that home contains `config.toml`, so do not
@@ -98,8 +105,8 @@ observes an active turn for up to the configured shutdown grace period (30
 seconds by default). Then stop the worker.
 
 ```sh
-docker compose stop controller
-docker compose stop worker
+docker compose -f docker/compose.yaml stop controller
+docker compose -f docker/compose.yaml stop worker
 ```
 
 Keep the state, Codex home and workspace volumes across restarts. Back up
@@ -114,15 +121,30 @@ reconciled from its saved thread and is never replayed. If its result cannot be
 established, it becomes `indeterminate`. Use a new queue and project for
 deliberate reinitialization so old queued jobs cannot replay.
 
+## CI and image publication
+
+GitHub Actions runs the unit suite and compiles `connector/` and `tests/` with
+Python 3.13 on pull requests targeting `main` and pushes to `main`. Tag pushes
+run the same validation for that tagged revision before the publication job.
+Tags must start with an ASCII letter or digit and contain at most 128 ASCII
+letters, digits, underscores, dots or hyphens. A valid tag publishes only
+`forgejo.alexlab.nl/alexlab/codex-dot-connector:<git-tag>` as a multi-platform
+image for `linux/amd64` and `linux/arm64`.
+
+The publication workflow needs repository secrets `FORGEJO_REGISTRY_USERNAME`
+and `FORGEJO_REGISTRY_TOKEN`. The workflow uses them only for the Forgejo
+registry login step. It does not create release tags or deploy the image.
+
 ## Local checks
 
+Run from the repository root with Python 3.13:
+
 ```sh
-python3 -m unittest discover -s tests -v
-python3 -m compileall -q connector tests
-CONNECTOR_CONFIG=./config.example.toml GITHUB_TOKEN_FILE=./local/fictional-token \
-  docker compose --env-file /dev/null config --quiet
+python3.13 -m unittest discover -s tests -v
+python3.13 -m compileall -q connector tests
+CONNECTOR_CONFIG="$PWD/config.example.toml" GITHUB_TOKEN_FILE="$PWD/local/fictional-token" \
+  docker compose -f docker/compose.yaml --env-file /dev/null config --quiet
 ```
 
 The real signed-in turn and Dot readback require separately authorized live
-verification. Apache-2.0 is proposed in the specification and requires an
-explicit owner decision before adoption or public publication.
+verification. This repository includes its [Apache License 2.0](LICENSE).

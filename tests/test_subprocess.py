@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from connector.app_server import AppServer, AppServerError
+from connector.adapters.app_server import AppServer, AppServerError
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_app_server.py"

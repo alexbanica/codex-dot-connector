@@ -9,19 +9,16 @@ import re
 from typing import Any, Mapping
 from uuid import UUID
 
+from ..domain.lifecycle import EXECUTION_REASON_CODES, PROBE_MARKER, JobState
+
 
 REQUEST_TITLE_PREFIX = "codex-dot-probe:"
-PROBE_MARKER = "CODEX_DOT_PROBE_OK"
 MAX_REQUEST_BYTES = 4096
 REQUEST_FIELDS = frozenset({"version", "job_id", "kind"})
-STATES = frozenset({"accepted", "running", "succeeded", "failed", "rejected", "indeterminate"})
+STATES = frozenset(state.value for state in JobState)
 RESULT_CODES = frozenset({PROBE_MARKER, "execution_failed", "execution_indeterminate", "request_rejected"})
 EVIDENCE_CODES = frozenset({"app_server_completed", "marker_verified", "turn_id_recorded"})
 REJECTION_CODES = frozenset({"invalid_body", "invalid_schema", "unsupported_version", "unsupported_kind", "unauthorized_author", "unauthorized_app", "pull_request", "duplicate_job_id", "issue_not_open"})
-EXECUTION_REASON_CODES = frozenset({
-    "worker_unavailable", "evidence_unavailable", "marker_mismatch",
-    "tool_attempt", "turn_failed", "timeout",
-})
 _OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _UUID_V4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 

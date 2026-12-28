@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from connector.protocol import (
+from connector.adapters.protocol import (
     MAX_REQUEST_BYTES,
     REQUEST_TITLE_PREFIX,
     ProtocolError,

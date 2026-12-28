@@ -1,6 +1,8 @@
 x-runtime: &runtime
   image: codex-dot-connector:local
-  build: .
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
   init: true
   read_only: true
   cap_drop: [ALL]
