@@ -1,0 +1,67 @@
+x-runtime: &runtime
+  image: codex-dot-connector:local
+  build: .
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+
+services:
+  controller:
+    <<: *runtime
+    user: "12001:12000"
+    environment:
+      HOME: /tmp
+    command: [python, -m, connector, run]
+    stop_grace_period: 90s
+    mem_limit: "${CONTROLLER_MEMORY:-1g}"
+    networks: [github]
+    volumes:
+      - state:/var/lib/connector
+      - ipc:/run/codex-dot:ro
+      - type: bind
+        source: "${CONNECTOR_CONFIG:?set CONNECTOR_CONFIG}"
+        target: /etc/connector/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets: [github_token]
+  worker:
+    <<: *runtime
+    user: "12002:12000"
+    environment:
+      HOME: /tmp
+      CODEX_HOME: /var/lib/codex
+    command: [python, -m, connector.worker]
+    mem_limit: "${WORKER_MEMORY:-7g}"
+    networks: [openai]
+    volumes:
+      - codex:/var/lib/codex
+      - probe:/var/lib/probe
+      - ipc:/run/codex-dot
+    stop_grace_period: 90s
+  login:
+    <<: *runtime
+    profiles: [operator]
+    user: "12002:12000"
+    environment:
+      HOME: /tmp
+      CODEX_HOME: /var/lib/codex
+    command: [codex, login, --device-auth]
+    mem_limit: "${WORKER_MEMORY:-7g}"
+    networks: [openai]
+    volumes:
+      - codex:/var/lib/codex
+secrets:
+  github_token:
+    file: "${GITHUB_TOKEN_FILE:?set GITHUB_TOKEN_FILE}"
+volumes:
+  state:
+  ipc:
+  codex:
+  probe:
+networks:
+  github:
+  openai:

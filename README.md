@@ -1,0 +1,128 @@
+# Codex Dot Connector
+
+A Dot submits a fixed connectivity probe through a private GitHub issue. A polling
+controller claims the issue and asks a separate Codex worker to run one turn.
+The controller publishes bounded, machine-readable status on the issue.
+See [Protocol V1](docs/protocol-v1.md) for request and result formats.
+
+## Prepare a private test queue
+
+1. Create a dedicated private repository and open a heartbeat issue. Record the
+   numeric repository ID and heartbeat issue number. Use a fresh project name
+   and queue for each independent deployment.
+2. Provision a dedicated reporter identity and a credential scoped to that
+   repository with Issues read/write and the metadata read access needed to
+   verify repository identity and visibility. Record the reporter's numeric
+   GitHub user ID. Keep the token in a private local file.
+3. Scope the Dot's GitHub access to the private test queue where supported.
+   Enable issue creation and comment retrieval. The Dot submits the request
+   and verifies the configured reporter's identity when reading status.
+   Create a disposable ordinary issue in the test queue. Inspect the authenticated
+   GitHub issue response for `user.id` and, if available,
+   `performed_via_github_app.id`. Configure those values for
+   the actual writer. Principals shared by multiple integrations share queue
+   authority. Use a dedicated writer where supported. Verify comment retrieval
+   from the Dot before relying on it for acceptance.
+4. Copy `config.example.toml` to `local/config.toml` and replace the fictional
+   IDs privately. Keep the configuration and credential readable by the
+   controller's container UID 12001. With rootful Docker and no user namespace
+   remapping, the owner can set UID 12001 and mode 0400. Use the corresponding
+   host UID with remapping. Compose file-backed secrets use bind mounts, so
+   configure permissions on the source file itself.
+
+## Build and start
+
+Use a designated native Linux ARM64 Docker host for the Raspberry Pi 5
+deployment. Confirm host identity, `uname -m`, Docker context and server
+architecture before building. Run the following in a private operator terminal
+with paths to the prepared local files.
+
+```sh
+export CONNECTOR_CONFIG="$PWD/local/config.toml"
+export GITHUB_TOKEN_FILE="$PWD/local/github-token"
+export COMPOSE_PROJECT_NAME=codex-dot-test
+docker compose config --quiet
+docker compose build
+docker compose run --rm login
+docker compose run --rm --no-deps controller python -m connector initialize
+docker compose up -d
+```
+
+The worker uses a fresh, dedicated Codex home volume at `/var/lib/codex`.
+It refuses to start app-server when that home contains `config.toml`, so do not
+copy a personal Codex home or add a configuration file there. The login command
+runs the official device-code flow and writes auth state to the Codex home
+volume. Enable device-code authentication in the account or workspace as
+required. Keep device codes and session output private. To
+reauthenticate, stop the services, run the login command again using the same
+project and volume, then start the services. See the [Codex authentication
+guide](https://developers.openai.com/codex/auth).
+
+Configure host enforcement before starting the deployment. Allow controller
+HTTPS to GitHub's API, worker and operator login HTTPS to the OpenAI endpoints
+required for Codex and authentication, and DNS to the approved resolver.
+Apply the restrictions to Docker container egress on the host. Compose networks
+separate services, while destination restrictions depend on the host policy.
+Verify both allowed traffic and denied traffic from each service network.
+There are no published ports. The controller and worker share a Unix socket
+directory. Their private mounts use separate UIDs, with the GitHub token
+mounted on the controller and Codex home mounted on the worker and login
+service. App-server is launched with integrations, plugins, shell, browser,
+computer, unified execution and multi-agent features disabled where supported.
+The worker requires a read-only, network-disabled turn sandbox and denies
+approval requests. The memory limits default to 1 GiB and 7 GiB. Set
+`CONTROLLER_MEMORY` and `WORKER_MEMORY` to override them.
+
+## Verify the deployment
+
+- Inspect the ARM64 image, container runtime user, read-only root filesystem,
+  memory ceiling, mounts and absence of published ports. Confirm the worker
+  cannot read the GitHub secret. Inspect logs, image layers and comment
+  payloads using dummy secret canaries for exposure checks.
+- Verify a current heartbeat on the configured private issue from the
+  configured reporter. A stale heartbeat indicates loss of reporting.
+- Have the Dot create a probe issue with a fresh UUIDv4. Check the API-reported
+  writer, then have the same Dot read back the status. Verify the reporter,
+  job ID, thread ID, terminal state and completion and marker evidence.
+- Restart with all volumes and verify the completed job creates no new turn.
+  Test unauthorized, malformed, unsupported and duplicate submissions and
+  verify the worker receives no corresponding dispatch. Ordinary issues and
+  comments cannot start work.
+- Exercise a second configuration with a different project and separately
+  scoped fixture or test credentials, using the same connector source.
+
+## Stop and recover
+
+Stop the controller first. It stops claiming jobs, persists dispatch state and
+observes an active turn for up to the configured shutdown grace period (30
+seconds by default). Then stop the worker.
+
+```sh
+docker compose stop controller
+docker compose stop worker
+```
+
+Keep the state, Codex home and workspace volumes across restarts. Back up
+persistent state while stopped, preserving the ledger together with any
+SQLite companion files, and protect the Codex home as an authentication
+secret. Restore only a consistent state for the same private queue. Missing,
+corrupt or uncertain state is a recovery incident. A stale backup may lack
+dispatch intents written after it was taken. Keep the connector stopped until
+continuity is established. A saved thread with durable proof that dispatch
+never began may be replaced if it disappeared. An uncertain dispatch is
+reconciled from its saved thread and is never replayed. If its result cannot be
+established, it becomes `indeterminate`. Use a new queue and project for
+deliberate reinitialization so old queued jobs cannot replay.
+
+## Local checks
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 -m compileall -q connector tests
+CONNECTOR_CONFIG=./config.example.toml GITHUB_TOKEN_FILE=./local/fictional-token \
+  docker compose --env-file /dev/null config --quiet
+```
+
+The real signed-in turn and Dot readback require separately authorized live
+verification. Apache-2.0 is proposed in the specification and requires an
+explicit owner decision before adoption or public publication.

@@ -1,0 +1,47 @@
+"""Configuration and secret boundary tests."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from connector.config import load_controller_config, read_github_token
+
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.toml"
+
+
+class ConfigTests(unittest.TestCase):
+    def test_second_queue_uses_same_loader(self):
+        original = load_controller_config(EXAMPLE)
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.toml"
+            config.write_text(
+                EXAMPLE.read_text().replace("fictional-control-queue", "another-queue")
+                .replace("420001", "450001").replace("420003", "450003")
+            )
+            second = load_controller_config(config)
+        self.assertNotEqual(second.repository, original.repository)
+        self.assertNotEqual(second.repository_id, original.repository_id)
+        self.assertNotEqual(second.allowed_user_ids, original.allowed_user_ids)
+        self.assertEqual(second.socket_path, original.socket_path)
+
+    def test_rejects_identity_overlap_and_path_override(self):
+        raw = EXAMPLE.read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.toml"
+            for value in (raw.replace("420003", "420002"), raw + 'state_dir = "/tmp"\n'):
+                with self.subTest(value=value):
+                    config.write_text(value)
+                    with self.assertRaisesRegex(ValueError, "invalid_config"):
+                        load_controller_config(config)
+
+    def test_secret_file_rejects_empty_multiline_and_oversized_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "token"
+            path.write_bytes(b"fixture-token\n")
+            self.assertEqual(read_github_token(path), "fixture-token")
+            for invalid in (b"", b"fixture\nsecond", b"x" * 2048):
+                with self.subTest(length=len(invalid)):
+                    path.write_bytes(invalid)
+                    with self.assertRaisesRegex(ValueError, "invalid_secret"):
+                        read_github_token(path)
