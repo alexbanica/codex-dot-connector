@@ -7,8 +7,10 @@ import socket
 import struct
 from typing import Any
 
-from ..application.ports import WorkerUnavailable
+from ..application.ports import DispatchRefused, WorkerUnavailable
 from ..domain.lifecycle import Inspection
+from ..domain.sessions import TurnObservation
+from .protocol_v2 import parse_output
 from .protocol import valid_execution_id
 
 
@@ -64,7 +66,12 @@ def call(
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connection.settimeout(timeout)
     try:
-        connection.connect(socket_path)
+        try:
+            connection.connect(socket_path)
+        except OSError as exc:
+            if operation == "v2_start":
+                raise DispatchRefused("worker unavailable before start") from exc
+            raise
         connection.sendall(_encode_message(request))
         response = _receive_message(connection)
     except (OSError, IPCError) as exc:
@@ -76,6 +83,8 @@ def call(
 
     if response.get("ok") is True and isinstance(response.get("result"), dict):
         return response["result"]
+    if operation == "v2_start" and response == {"ok": False, "error": "start_refused"}:
+        raise DispatchRefused("worker refused start")
     error = response.get("error")
     if isinstance(error, str) and error in {"invalid_request", "worker_unavailable", "operation_failed"}:
         raise IPCError(error)
@@ -124,9 +133,66 @@ class SocketWorker:
             reason if isinstance(reason, str) else None,
         )
 
+    def _v2(self, operation: str, keys: set[str], **payload) -> dict:
+        for name in ("thread_id", "turn_id", "boundary"):
+            if payload.get(name) is not None:
+                _required_input_id(payload[name])
+        response = call(self.socket_path, operation, payload, self.request_timeout)
+        if response.keys() != keys:
+            raise IPCError("invalid session reply")
+        return response
+
+    def v2_quiescent(self) -> bool:
+        return self._v2("v2_quiescent", {"quiescent"})["quiescent"] is True
+
+    def v2_create(self) -> str:
+        return _required_input_id(self._v2("v2_create", {"thread_id"})["thread_id"])
+
+    def v2_resume(self, thread_id: str) -> str | None:
+        value = self._v2("v2_resume", {"boundary"}, thread_id=thread_id)["boundary"]
+        return None if value is None else _required_input_id(value)
+
+    def v2_start(self, thread_id: str, boundary: str | None, instruction: str) -> str:
+        response = self._v2("v2_start", {"turn_id"}, thread_id=thread_id,
+                            boundary=boundary, instruction=instruction)
+        turn_id = _required_input_id(response["turn_id"])
+        if turn_id == boundary:
+            raise IPCError("repeated turn identifier")
+        return turn_id
+
+    def v2_inspect(self, thread_id: str, boundary: str | None, turn_id: str | None) -> TurnObservation:
+        response = self._v2("v2_inspect", {"turn_id", "state", "output", "reason"},
+                            thread_id=thread_id, boundary=boundary, turn_id=turn_id)
+        state, reason = response["state"], response["reason"]
+        observed = _required_input_id(response["turn_id"])
+        if (state not in ("running", "completed", "failed", "interrupted")
+                or observed == boundary or (turn_id is not None and observed != turn_id)
+                or (reason is not None and (state != "failed" or reason not in
+                    ("turn_failed", "tool_attempt", "output_invalid", "disclosure_rejected")))):
+            raise IPCError("invalid session observation")
+        if state == "completed":
+            try:
+                output = parse_output(json.dumps(response["output"], ensure_ascii=False))
+            except ValueError as exc:
+                raise IPCError("invalid session output") from exc
+        elif response["output"] is not None:
+            raise IPCError("unexpected session output")
+        else:
+            output = None
+        return TurnObservation(state, observed, output, reason)
+
+    def v2_interrupt(self, thread_id: str, turn_id: str) -> None:
+        self._v2("v2_interrupt", set(), thread_id=thread_id, turn_id=turn_id)
+
 
 def _required_id(response: dict[str, Any], key: str) -> str:
     value = response.get(key)
     if not isinstance(value, str) or not valid_execution_id(value):
         raise ValueError(f"worker response omitted {key}")
+    return value
+
+
+def _required_input_id(value: str) -> str:
+    if not isinstance(value, str) or not valid_execution_id(value):
+        raise IPCError("invalid identifier")
     return value

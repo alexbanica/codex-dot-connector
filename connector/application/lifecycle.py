@@ -12,12 +12,13 @@ from .ports import Ledger, Queue, StatusEncoder, WorkerPort, WorkerUnavailable
 
 if TYPE_CHECKING:
     from ..config import ControllerConfig
+    from .sessions import SessionLifecycle
 
 
 class ProbeLifecycle:
     def __init__(
         self, ledger: Ledger, queue: Queue, worker: WorkerPort, encode_status: StatusEncoder,
-        config: ControllerConfig, stop_event: threading.Event,
+        config: ControllerConfig, stop_event: threading.Event, sessions: SessionLifecycle | None = None,
     ) -> None:
         self.ledger = ledger
         self.queue = queue
@@ -25,16 +26,55 @@ class ProbeLifecycle:
         self.encode_status = encode_status
         self.config = config
         self.stop_event = stop_event
+        self.sessions = sessions
+        self._windows = {}
+        self._probe_first = False
 
     def poll_and_report(self) -> None:
         self.queue.verify_reporter()
         ready = self.worker.ready()
+        if self.sessions:
+            self._poll_both(ready)
+            return
         self.queue.heartbeat(ready, bool(self.ledger.jobs_needing_reconciliation()))
         self.reconcile(ready=ready)
         if not self.stop_event.is_set():
             self.poll(ready=self.worker.ready())
         if not self.stop_event.is_set():
             self.deliver_outbox()
+
+    def _poll_both(self, ready: bool) -> None:
+        sessions = self.sessions
+        probes = self.ledger.jobs_needing_reconciliation()
+        self.queue.heartbeat(ready, bool(probes) or sessions.busy())
+        if ready and not probes:
+            sessions.resume_pending()
+        if ready and not sessions.busy() and not any(job.dispatch_intent for job in probes):
+            self.reconcile(ready=ready)
+        if self.stop_event.is_set():
+            return
+
+        # Rotate first use of the idle slot. Both queues are also serviced
+        # while occupied, including sticky V2 busy decisions and read-only work.
+        def poll_probes():
+            self.poll(ready=not sessions.busy() and self.worker.ready())
+
+        def poll_sessions():
+            sessions.poll(busy=bool(self.ledger.jobs_needing_reconciliation()), ready=ready)
+
+        polls = (poll_probes, poll_sessions) if self._probe_first else (poll_sessions, poll_probes)
+        if not probes and not sessions.busy():
+            self._probe_first = not self._probe_first
+        for poll in polls:
+            if not self.stop_event.is_set():
+                poll()
+        if not self.stop_event.is_set():
+            # A V1 issue-local transport failure must not starve sessions.
+            # V2 rechecks both repository and reporter before writing.
+            try:
+                self.deliver_outbox()
+            finally:
+                sessions.deliver_outbox()
 
     def poll(self, *, ready: bool) -> None:
         if self.stop_event.is_set():
@@ -44,6 +84,8 @@ class ProbeLifecycle:
             if self.stop_event.is_set():
                 return
             number = candidate.issue_number
+            if self.sessions and self.sessions.ledger.seen(number):
+                continue
             if self.ledger.get_issue_job(repository_id, number) is not None:
                 continue
             if candidate.rejection_reason is not None:
@@ -134,6 +176,8 @@ class ProbeLifecycle:
         deadline = time.monotonic() + self.config.reconcile_seconds
         shutdown_deadline = None
         observed_running = False
+        if self.sessions:
+            deadline, observed_running = self._windows.get(key, (deadline, False))
         while True:
             now = time.monotonic()
             if self.stop_event.is_set() and shutdown_deadline is None:
@@ -163,6 +207,11 @@ class ProbeLifecycle:
                     evidence_codes=("turn_id_recorded",) if job.turn_id else (),
                 ))
                 return
+            if self.sessions:
+                # Leave the remaining reconciliation window open across ticks.
+                # A long V1 probe must not block V2 inspect/list or reporting.
+                self._windows[key] = (deadline, observed_running)
+                return
             delay = min(1, max(0, deadline - time.monotonic()))
             if self.stop_event.is_set():
                 time.sleep(delay)
@@ -173,6 +222,7 @@ class ProbeLifecycle:
         key = event.job_id
         if key is None:
             raise ValueError("execution result has no job identity")
+        self._windows.pop(key, None)
         current = self.ledger.get_job(key)
         if current is None or current.state.terminal:
             return

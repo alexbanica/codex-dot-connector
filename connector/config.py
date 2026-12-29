@@ -21,13 +21,18 @@ class ControllerConfig:
     request_timeout: int = 10
     reconcile_seconds: int = 60
     shutdown_seconds: int = 30
+    v2_enabled: bool = False
 
     @property
     def shares_reporter_identity(self) -> bool:
         return self.reporter_user_id in self.allowed_user_ids
 
     def __post_init__(self) -> None:
-        if self.shares_reporter_identity and (
+        if type(self.v2_enabled) is not bool:
+            raise ValueError("invalid_config")
+        if self.v2_enabled and (not self.allowed_user_ids or not all(map(_positive_id, self.allowed_user_ids))):
+            raise ValueError("invalid_config")
+        if (self.v2_enabled or self.shares_reporter_identity) and (
             not self.allowed_app_ids or not all(map(_positive_id, self.allowed_app_ids))
         ):
             raise ValueError("invalid_config")
@@ -60,7 +65,7 @@ def load_controller_config(path="/etc/connector/config.toml"):
         "shutdown_seconds": (1, 60),
     }
     required = names.keys() | identifiers | {"allowed_user_ids"}
-    if not required <= raw.keys() or raw.keys() - required - limits.keys() - {"allowed_app_ids"}:
+    if not required <= raw.keys() or raw.keys() - required - limits.keys() - {"allowed_app_ids", "v2_enabled"}:
         raise ValueError("invalid_config")
     for key, pattern in names.items():
         if not isinstance(raw[key], str) or re.fullmatch(pattern, raw[key]) is None:

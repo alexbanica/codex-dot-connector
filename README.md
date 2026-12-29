@@ -4,6 +4,9 @@ A Dot submits a fixed connectivity probe through a private GitHub issue. A polli
 controller claims the issue and asks a separate Codex worker to run one turn.
 The controller publishes bounded, machine-readable status on the issue.
 See [Protocol V1](docs/protocol-v1.md) for request and result formats.
+Persistent conversational sessions are an explicitly enabled pilot described in
+[Protocol V2](docs/protocol-v2.md). They accept synthetic text only and do not
+provide repository, shell, deployment or host access.
 
 ## Prepare a private test queue
 
@@ -119,11 +122,66 @@ SQLite companion files, and protect the Codex home as an authentication
 secret. Restore only a consistent state for the same private queue. Missing,
 corrupt or uncertain state is a recovery incident. A stale backup may lack
 dispatch intents written after it was taken. Keep the connector stopped until
-continuity is established. A saved thread with durable proof that dispatch
+continuity is established. A V1 probe thread with durable proof that dispatch
 never began may be replaced if it disappeared. An uncertain dispatch is
 reconciled from its saved thread and is never replayed. If its result cannot be
 established, it becomes `indeterminate`. Use a new queue and project for
 deliberate reinitialization so old queued jobs cannot replay.
+
+## Enable V2 and upgrade
+
+V2 is off by default. To enable it, set `v2_enabled = true` and configure
+nonempty `allowed_user_ids` and `allowed_app_ids`. V2 requires both the numeric
+GitHub author and App IDs on every command, including when reporter and writer
+are separate. The issue must be original, unedited content. See the protocol
+for the command title, JSON schema, event format and Dot consumer rules.
+
+Upgrade the existing deployment in place with the same Compose project name,
+controller state volume, Codex home volume and workspace volume. Stop the
+controller and worker, make a consistent backup of the stopped controller
+database (including SQLite companion files), and preserve the Codex home and
+workspace volumes. Then install/build the new image, update the config, and
+start with the same volumes. The additive migration preserves V1 records and
+pending outbox events. A migration error must stop V2 polling. Do not remove,
+initialize over, or recreate the database. Keep each volume attached to its
+existing service and project. The controller state is authoritative for
+commands and turn intents. Codex home holds authentication and thread history.
+Keep the isolated probe workspace and preserve existing ownership.
+controller state uses UID 12001, Codex home and probe workspace use UID 12002,
+and the shared IPC directory uses group 12000.
+
+Do not run old and new controller or worker versions against these volumes at
+the same time. The ledger keeps the original V1 admission policy. If the
+existing separate reporter allowed author-only V1 probes, adding App IDs for
+V2 leaves that V1 policy intact. Existing V1 App requirements remain binding.
+A new deployment with both versions enabled requires both IDs on both protocols.
+Keep GitHub GraphQL issue and timeline read access available for V2 admission.
+
+For rollback, stop both services and retain all three volumes. Roll back only
+to a version that can open the migrated state without modifying or discarding
+V2 tables, or restore the complete pre-upgrade backup while all services are
+stopped. Rollback is safe only when there are no unresolved turns, outstanding
+questions or blockers, or pending reports. A restored snapshot can omit later
+command claims or dispatch intents. Keep the deployment stopped until the
+queue, ledger and thread histories have been reconciled. Retain all V2 claims
+before ever enabling V2 again on that queue. If continuity cannot be proven,
+quarantine the restored state and use a new private queue and project.
+
+## Synthetic V2 live acceptance
+
+Live acceptance needs separate authorization for the private queue and signed-in
+worker. Use only disposable synthetic instructions and the configured original
+issue writer. Create, list, inspect, resume, send, respond and interrupt
+sessions. Exercise a clarification, reject a stale correlation ID, and verify
+the same thread with distinct turn IDs. Check the bounded result and evidence.
+Confirm resume preserves the thread without starting a turn. Observe progress
+on a long turn. Interrupt a separate turn by ID and verify terminal interruption.
+Restart with completed and awaiting-input sessions. Inspect both snapshots,
+answer the saved request and confirm no prior V1 job or V2 turn executes again. Verify unauthorized,
+edited, malformed and duplicate issues are rejected and ordinary comments do
+not execute. Run a fresh V1 probe and confirm its original status format. Keep
+fixture results separate from these live observations. Fixtures do not establish
+provider, model, deployed isolation or restart behavior.
 
 ## CI and image publication
 

@@ -51,6 +51,19 @@ class ConfigTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "invalid_config"):
                             load_controller_config(config)
 
+    def test_v2_is_opt_in_and_requires_app_allowlist(self):
+        raw = EXAMPLE.read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            path.write_text(raw)
+            self.assertFalse(load_controller_config(path).v2_enabled)
+            path.write_text(raw.replace("v2_enabled = false", "v2_enabled = true"))
+            with self.assertRaisesRegex(ValueError, "invalid_config"):
+                load_controller_config(path)
+            path.write_text(raw.replace("v2_enabled = false", "v2_enabled = true")
+                            .replace("# allowed_app_ids = [420004]", "allowed_app_ids = [420004]"))
+            self.assertTrue(load_controller_config(path).v2_enabled)
+
     def test_secret_file_rejects_empty_multiline_and_oversized_content(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "token"
