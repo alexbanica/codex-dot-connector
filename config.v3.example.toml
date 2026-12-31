@@ -27,10 +27,11 @@ pi_memory_limit_mb = 8192
 
 [[v3.repositories]]
 repository_id = "example-app"
-canonical_remote = "https://git.example.invalid/team/example-app.git"
-provider_id = "example-provider-42"
+canonical_remote = "https://github.com/example-operator/example-app.git"
+provider_id = "123456789"
 allowed_revisions = ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
-access_ceiling = "write"
+access_ceiling = "read"
+credential_file = "/run/secrets/example_repository_read_header"
 
 [[v3.grants]]
 assignment_id = "18357e3d-c1ba-41f0-a166-2623678f147d"
@@ -38,7 +39,7 @@ instruction_sha256 = "1b424e65097d495400994b1e4e320dfe6f59d0b07a34ba9c7118ff6d9b
 repository_id = "example-app"
 starting_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 permitted_roles = ["developer", "code-reviewer"]
-actions = ["read", "write", "pull_request"]
+actions = ["read"]
 grant_revision = 1
 authorized_user_id = 1002
 authorized_app_id = 2002

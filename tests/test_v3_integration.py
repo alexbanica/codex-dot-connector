@@ -69,3 +69,28 @@ class EffectRecoveryTests(unittest.TestCase):
                 execute_effect(ledger, assignment_id, intent, lost_ack,
                                authorize=lambda: True, observe=lambda _: None)
             self.assertEqual(attempts, ["called"])
+
+
+class LegacyStartupMigrationTests(unittest.TestCase):
+    def test_v3_additive_migration_preserves_legacy_job_and_outbox_on_reopen(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "connector.sqlite3"
+            Store.initialize(path)
+            store = Store(path)
+            job_id = "legacy-job"
+            self.assertTrue(store.insert_job(job_id, 7, 40, "running"))
+            store.enqueue("legacy-event", job_id, 40, '{"legacy":true}')
+            store.close()
+
+            normal_startup = Store(path)
+            ledger = V3Store(normal_startup, 7)
+            self.assertEqual(normal_startup.get_job(job_id).state, "running")
+            self.assertEqual([event.event_id for event in normal_startup.pending_events()], ["legacy-event"])
+            self.assertEqual(normal_startup.connection.execute("PRAGMA user_version").fetchone()[0], 1)
+            normal_startup.close()
+
+            reopened = Store(path)
+            V3Store(reopened, 7)
+            self.assertEqual(reopened.get_issue_job(7, 40).identity.job_id, job_id)
+            self.assertEqual([event.body for event in reopened.pending_events()], ['{"legacy":true}'])
+            reopened.close()

@@ -23,13 +23,20 @@ def verify_inventory(skills_dir: Path, roles_dir: Path) -> str:
 def stage_workflow(source: Path, expected_revision: str, codex_home: Path) -> str:
     """Install the exact tracked workflow bundle into a private Codex home."""
     import os, subprocess, tarfile, io
-    if not expected_revision or len(expected_revision) != 40:
+    import re
+    if not isinstance(expected_revision, str) or not re.fullmatch(r"[0-9a-f]{40}", expected_revision):
         raise WorkflowError("invalid workflow revision pin")
+    if codex_home.is_symlink():
+        raise WorkflowError("unsafe Codex home")
+    if codex_home.exists() and (not codex_home.is_dir() or any(codex_home.iterdir())):
+        raise WorkflowError("V3 Codex home must be empty before workflow staging")
+    codex_home.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if codex_home.stat().st_mode & 0o077:
+        raise WorkflowError("V3 Codex home permissions are too broad")
     resolved = source.resolve(strict=True)
     actual = subprocess.run(["git", "-C", str(resolved), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=10).stdout.strip()
     if actual != expected_revision: raise WorkflowError("workflow revision mismatch")
     archive = subprocess.run(["git", "-C", str(resolved), "archive", expected_revision, "ai", "scripts"], check=True, capture_output=True, timeout=20).stdout
-    codex_home.mkdir(parents=True, mode=0o700, exist_ok=True)
     bundle = codex_home / "workflow-source"
     if bundle.exists() or bundle.is_symlink(): raise WorkflowError("workflow staging path already exists")
     bundle.mkdir(mode=0o700)

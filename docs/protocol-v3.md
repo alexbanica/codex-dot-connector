@@ -54,3 +54,17 @@ keeps its reservation for recovery.
   "reason_code": "session_create_unverified"
 }
 ```
+
+Use the [command reply schema](../schemas/v3/command-reply.schema.json) for
+command-issue replies. An unavailable reply includes the command ID and
+reporter event metadata. An accepted query may include an assignment snapshot,
+session summary, a bounded list page, or a structured outcome. The cursor on a
+list page belongs to its verified principal and the query that returned it.
+The adapter rechecks the grant before assembling subsequent pages.
+
+A [turn outcome](../schemas/v3/outcome.schema.json) describes a complete or
+partial result, a question, or a blocker. The result codec accepts bounded
+summary and evidence fields with repository-relative paths and optional line
+ranges. Approval commands are outside the read-only profile. Completion
+describes a worker outcome. Integration-gated dependencies remain blocked
+until verified integration and the required handoff are available.

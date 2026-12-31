@@ -28,13 +28,11 @@ class ProtocolV3Tests(unittest.TestCase):
         with self.assertRaises(protocol_v3.ProtocolError):
             protocol_v3.parse_command(json.dumps(base | {"kind": []}))
 
-    def test_approval_and_session_commands_bind_correlation_and_identity(self):
+    def test_beta2_rejects_reserved_approval_commands(self):
         assignment_id, correlation_id = str(uuid4()), str(uuid4())
         approval = {"version": 3, "kind": "approve_spec", "command_id": str(uuid4()),
                     "assignment_id": assignment_id, "correlation_id": correlation_id,
                     "artifact_digest": "a" * 64, "grant_revision": "grant-7"}
-        self.assertEqual(protocol_v3.parse_command(json.dumps(approval)).correlation_id, correlation_id)
-        del approval["grant_revision"]
         with self.assertRaises(protocol_v3.ProtocolError):
             protocol_v3.parse_command(json.dumps(approval))
         followup = {"version": 3, "kind": "followup", "command_id": str(uuid4()),
@@ -53,6 +51,19 @@ class ProtocolV3Tests(unittest.TestCase):
             starting_commit="b" * 40, summary="started")
         parsed = protocol_v3.parse_event(body)
         self.assertEqual((parsed["event_id"], parsed["sequence"]), (event_id, 2))
+
+    def test_turn_outcome_variants_and_evidence_paths_are_strict(self):
+        result = {"kind": "result", "status": "partial", "summary": "Two findings",
+                  "evidence": [{"path": "connector/a.py", "start_line": 2, "end_line": 4}]}
+        self.assertEqual(protocol_v3.parse_turn_outcome(json.dumps(result)), result)
+        waiting = {"kind": "waiting", "question": "Which target should I inspect?"}
+        self.assertEqual(protocol_v3.parse_turn_outcome(json.dumps(waiting)), waiting)
+        blocked = {"kind": "blocked", "reason_code": "grant_revoked", "explanation": "Grant unavailable"}
+        self.assertEqual(protocol_v3.parse_turn_outcome(json.dumps(blocked)), blocked)
+        for path in ("../secret", "/etc/passwd", "a//b", "a\\b"):
+            invalid = result | {"evidence": [{"path": path}]}
+            with self.subTest(path=path), self.assertRaises(protocol_v3.ProtocolError):
+                protocol_v3.parse_turn_outcome(json.dumps(invalid))
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 COMMAND_KINDS = frozenset({
     "assign", "assignments", "sessions", "inspect", "followup", "respond",
-    "interrupt", "result", "approve_spec", "approve_plan",
+    "interrupt", "result",
 })
 ASSIGNMENT_STATES = frozenset({
     "queued", "running", "waiting", "blocked", "uncertain", "completed",
@@ -27,6 +27,7 @@ class Command:
     artifact_digest: str | None = None
     spec_digest: str | None = None
     grant_revision: str | None = None
+    cursor: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

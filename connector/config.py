@@ -182,7 +182,7 @@ def _parse_v3(value):
     repositories = []
     repository_ids = set()
     for row in repository_rows:
-        if not isinstance(row, dict) or row.keys() != {"repository_id", "canonical_remote", "provider_id", "allowed_revisions", "access_ceiling"}:
+        if not isinstance(row, dict) or row.keys() not in ({"repository_id", "canonical_remote", "provider_id", "allowed_revisions", "access_ceiling"}, {"repository_id", "canonical_remote", "provider_id", "allowed_revisions", "access_ceiling", "credential_file"}):
             raise ValueError("invalid_config")
         revisions = row["allowed_revisions"]
         if not isinstance(revisions, list) or len(revisions) > 256 or not all(isinstance(item, str) for item in revisions):
@@ -190,8 +190,14 @@ def _parse_v3(value):
         if (not all(isinstance(row[name], str) for name in ("repository_id", "canonical_remote", "provider_id", "access_ceiling"))
                 or not all(isinstance(revision, str) for revision in revisions)):
             raise ValueError("invalid_config")
+        if enabled and not row["canonical_remote"].startswith("https://"):
+            raise ValueError("invalid_config")
+        credential_file = _absolute_path(row.get("credential_file"))
+        if enabled and credential_file is None:
+            raise ValueError("invalid_config")
         registration = RepositoryRegistration(row["repository_id"], row["canonical_remote"],
-                                              row["provider_id"], frozenset(revisions), row["access_ceiling"])
+                                              row["provider_id"], frozenset(revisions), row["access_ceiling"],
+                                              credential_file)
         if registration.repository_id in repository_ids:
             raise ValueError("invalid_config")
         repository_ids.add(registration.repository_id)
@@ -219,7 +225,8 @@ def _parse_v3(value):
         registration = next((item for item in repositories if item.repository_id == row["repository_id"]), None)
         roles = row["permitted_roles"]
         actions = row["actions"]
-        if (registration is None or row["starting_commit"] not in registration.allowed_revisions
+        if (registration is None or enabled and registration.access_ceiling != "read"
+                or row["starting_commit"] not in registration.allowed_revisions
                 or not isinstance(roles, list) or not roles
                 or not all(isinstance(role, str) for role in roles) or len(set(roles)) != len(roles)
                 or not set(roles) <= roles_allowed or not isinstance(actions, list) or not actions
@@ -227,6 +234,7 @@ def _parse_v3(value):
                 or len(set(actions)) != len(actions) or not set(actions) <= actions_allowed
                 or "read" not in actions or "write" in actions and registration.access_ceiling != "write"
                 or "pull_request" in actions and "write" not in actions
+                or enabled and actions != ["read"]
                 or type(row["grant_revision"]) is not int or row["grant_revision"] < 1
                 or not _positive_id(row["authorized_user_id"]) or row["authorized_user_id"] not in user_ids
                 or not _positive_id(row["authorized_app_id"]) or row["authorized_app_id"] not in app_ids):

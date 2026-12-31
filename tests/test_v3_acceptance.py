@@ -1,6 +1,7 @@
 """Verify the documented draft interface and the disabled runtime boundary."""
 
 import re
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -41,3 +42,16 @@ class DraftBoundaryTests(unittest.TestCase):
                 controller.run(config, "fictional-token", None)
         lock.assert_not_called()
         github.assert_not_called()
+
+    def test_disabled_config_preserves_beta1_grant_shape(self):
+        body = (ROOT / "config.v3.example.toml").read_text()
+        body = re.sub(r'^credential_file = .*\n', "", body, flags=re.MULTILINE)
+        body = body.replace('access_ceiling = "read"', 'access_ceiling = "write"')
+        body = body.replace('actions = ["read"]', 'actions = ["read", "write", "pull_request"]')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            path.write_text(body)
+            self.assertFalse(load_controller_config(path).v3.enabled)
+            path.write_text(body.replace("[v3]\nenabled = false", "[v3]\nenabled = true"))
+            with self.assertRaises(ValueError):
+                load_controller_config(path)

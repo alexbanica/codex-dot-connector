@@ -90,6 +90,7 @@ class Dependency:
     dependencies: tuple[str, ...]
     state: str
     handoff_verified: bool = False
+    integration_required: bool = False
 
 
 def dependency_state(assignment_id: str, assignments: dict[str, Dependency]) -> DependencyState:
@@ -114,6 +115,7 @@ def dependency_state(assignment_id: str, assignments: dict[str, Dependency]) -> 
         if item.state in {"blocked", "failed", "uncertain", "interrupted"} or (
             DependencyState.BLOCKED in prerequisites
             or item.state == "completed" and not item.handoff_verified
+            or item.integration_required
         ):
             state = DependencyState.BLOCKED
         elif DependencyState.WAITING in prerequisites or item.state != "completed":
@@ -208,6 +210,16 @@ def match_assignment_grant(candidate, config):
     return grant
 
 
+def match_current_access(original, requester, config, *, recorded_grant_revision):
+    """Revalidate the original assignment and require its owning principal."""
+    grant = match_assignment_grant(original, config)
+    if (str(grant.grant_revision) != recorded_grant_revision
+            or requester.author_id != original.author_id
+            or requester.app_id != original.app_id):
+        raise DecisionRejected("assignment_unavailable")
+    return grant
+
+
 def admit_assignment(ledger, candidate, config, queued_count):
     """Persist the authorized command and initial assignment in one transaction."""
     grant = match_assignment_grant(candidate, config)
@@ -225,3 +237,99 @@ def admit_assignment(ledger, candidate, config, queued_count):
             role=command.role,
         )
     return True
+
+
+class AssignmentQueries:
+    """Answer authorized reads from durable state with bounded opaque pages."""
+
+    _PAGE_SIZE = 20
+    _MAX_CURSORS = 128
+
+    def __init__(self, ledger, current_config):
+        self.ledger = ledger
+        self.current_config = current_config
+        self._cursors = {}
+
+    def _authorize(self, assignment, candidate):
+        if assignment is None:
+            raise DecisionRejected("assignment_unavailable")
+        original = self.ledger.assignment_origin(assignment["assignment_id"])
+        if original is None:
+            raise DecisionRejected("assignment_unavailable")
+        return match_current_access(original, candidate, self.current_config(),
+                                    recorded_grant_revision=assignment["grant_revision"])
+
+    @staticmethod
+    def _snapshot(assignment):
+        return {
+            "assignment_id": assignment["assignment_id"], "role": assignment["owner_role"],
+            "repository_id": assignment["repository_id"], "starting_commit": assignment["starting_commit"],
+            "state": assignment["state"],
+        }
+
+    def _session(self, assignment, session):
+        return {**self._snapshot(assignment), "state": session["state"],
+                **{key: session[key] for key in ("session_id", "turn_id", "correlation_id")
+                   if session[key] is not None}}
+
+    def _page(self, candidate, entries, key):
+        from uuid import uuid4
+
+        entries = entries[:self._PAGE_SIZE + 1]
+        reply = {"items": entries[:self._PAGE_SIZE]}
+        if len(entries) > self._PAGE_SIZE:
+            cursor = uuid4().hex
+            if len(self._cursors) >= self._MAX_CURSORS:
+                del self._cursors[next(iter(self._cursors))]
+            self._cursors[cursor] = (self._scope(candidate), entries[self._PAGE_SIZE - 1][key])
+            reply["cursor"] = cursor
+        return reply
+
+    @staticmethod
+    def _scope(candidate):
+        return (candidate.author_id, candidate.app_id, candidate.command.kind,
+                candidate.command.assignment_id)
+
+    def answer(self, candidate):
+        import json
+
+        config = self.current_config()
+        command = candidate.command
+        if (command is None or not config.enabled or candidate.author_id not in config.operator_user_ids
+                or candidate.app_id not in config.operator_app_ids):
+            raise DecisionRejected("assignment_unavailable")
+        after = ""
+        if command.cursor:
+            cursor = self._cursors.get(command.cursor)
+            if cursor is None or cursor[0] != self._scope(candidate):
+                raise DecisionRejected("assignment_unavailable")
+            after = cursor[1]
+        if command.kind == "assignments":
+            entries = []
+            for assignment_id in sorted(config.grant_map):
+                if assignment_id <= after:
+                    continue
+                assignment = self.ledger.assignment_record(assignment_id)
+                try:
+                    self._authorize(assignment, candidate)
+                except DecisionRejected:
+                    continue
+                entries.append(self._snapshot(assignment))
+                if len(entries) > self._PAGE_SIZE:
+                    break
+            return self._page(candidate, entries, "assignment_id")
+
+        assignment = self.ledger.assignment_record(command.assignment_id)
+        self._authorize(assignment, candidate)
+        if command.kind == "sessions":
+            rows = self.ledger.assignment_sessions(command.assignment_id, after=after, limit=self._PAGE_SIZE)
+            return self._page(candidate, [self._session(assignment, row) for row in rows], "session_id")
+        if command.kind == "inspect":
+            reply = {"assignment": self._snapshot(assignment)}
+            sessions = self.ledger.assignment_sessions(command.assignment_id, limit=1)
+            if sessions:
+                reply["session"] = self._session(assignment, sessions[0])
+            return reply
+        if command.kind == "result" and assignment["result"] is not None:
+            return {"assignment": self._snapshot(assignment), "outcome": json.loads(assignment["result"])}
+        raise DecisionRejected("assignment_unavailable")

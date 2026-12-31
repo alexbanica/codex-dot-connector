@@ -67,6 +67,10 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(dependency_state("root", items), DependencyState.READY)
         items["child"] = replace(child, handoff_verified=False)
         self.assertEqual(dependency_state("root", items), DependencyState.BLOCKED)
+        items["child"] = replace(child, integration_required=True)
+        self.assertEqual(dependency_state("root", items), DependencyState.BLOCKED)
+        items["child"] = replace(child, state="awaiting_merge", integration_required=True)
+        self.assertEqual(dependency_state("root", items), DependencyState.BLOCKED)
         items["child"] = replace(child, state="waiting")
         self.assertEqual(dependency_state("root", items), DependencyState.WAITING)
         items["child"] = replace(child, state="uncertain")
@@ -91,3 +95,91 @@ class SchedulingTests(unittest.TestCase):
         self.assertTrue(limits.can_create_session(3))
         self.assertFalse(limits.can_admit(6))
         self.assertTrue(limits.can_admit(5))
+
+
+class AssignmentQueryTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from hashlib import sha256
+        from pathlib import Path
+        from uuid import uuid4
+        from connector.adapters.repositories_v3 import RepositoryRegistration
+        from connector.adapters.store import Store
+        from connector.adapters.store_v3 import V3Store
+        from connector.application.orchestration_v3 import AssignmentQueries
+        from connector.config import AssignmentGrantV3, V3Config
+        from connector.domain.v3 import Candidate, Command
+
+        self.temp = tempfile.TemporaryDirectory()
+        path = Path(self.temp.name) / "ledger.sqlite3"
+        Store.initialize(path)
+        self.store = Store(path)
+        self.addCleanup(self.store.close)
+        self.addCleanup(self.temp.cleanup)
+        self.ledger = V3Store(self.store, 7)
+        self.assignment_id = str(uuid4())
+        self.commit = "a" * 40
+        self.instruction = ""
+        self.revision = "1"
+        self.grant = AssignmentGrantV3(
+            self.assignment_id, sha256(self.instruction.encode()).hexdigest(), "fixture", self.commit,
+            frozenset({"explorer"}), frozenset({"read"}), 1, 4, 9,
+        )
+        self.registration = RepositoryRegistration(
+            "fixture", "https://github.com/example-org/example-repo", "123", frozenset({self.commit}),
+        )
+        self.current = [V3Config(
+            enabled=True, operator_user_ids=frozenset({4}), operator_app_ids=frozenset({9}),
+            repositories=(self.registration,), grants=(self.grant,),
+        )]
+        self.original = Candidate(5, command=Command(
+            "assign", self.assignment_id, role="explorer", repository_id="fixture", revision=self.commit,
+        ), author_id=4, app_id=9)
+        self.ledger.claim(self.original, grant_id=self.assignment_id, grant_revision=self.revision)
+        self.ledger.assignment(
+            assignment_id=self.assignment_id, issue_number=5, grant_id=self.assignment_id,
+            grant_revision=self.revision, repository_id="fixture", starting_commit=self.commit, role="explorer",
+        )
+        self.queries = AssignmentQueries(self.ledger, lambda: self.current[0])
+        self.Candidate, self.Command, self.uuid4 = Candidate, Command, uuid4
+
+    def test_revoked_revision_and_other_principal_disclose_no_assignment(self):
+        from connector.application.orchestration_v3 import DecisionRejected
+
+        query = self.Candidate(6, command=self.Command("inspect", str(self.uuid4()),
+                                                       assignment_id=self.assignment_id),
+                               author_id=4, app_id=9)
+        changed = replace(self.grant, grant_revision=2)
+        self.current[0] = replace(self.current[0], grants=(changed,))
+        with self.assertRaisesRegex(DecisionRejected, "assignment_unavailable"):
+            self.queries.answer(query)
+        self.current[0] = replace(self.current[0], grants=(self.grant,))
+        stranger = replace(query, author_id=8)
+        with self.assertRaisesRegex(DecisionRejected, "assignment_unavailable"):
+            self.queries.answer(stranger)
+
+    def test_cursor_is_bound_to_query_scope_and_authorized_owner(self):
+        from connector.application.orchestration_v3 import DecisionRejected
+
+        for index in range(21):
+            self.ledger.create_session(
+                session_id=f"session_{index:02d}", assignment_id=self.assignment_id, role="explorer",
+                thread_id=f"thread_{index:02d}", workflow_digest="b" * 64,
+            )
+        first = self.Candidate(6, command=self.Command("sessions", str(self.uuid4()),
+                                                       assignment_id=self.assignment_id),
+                               author_id=4, app_id=9)
+        page = self.queries.answer(first)
+        self.assertEqual(len(page["items"]), 20)
+        self.assertIn("cursor", page)
+        next_query = replace(first, command=replace(first.command, command_id=str(self.uuid4()),
+                                                    cursor=page["cursor"]))
+        next_page = self.queries.answer(next_query)
+        self.assertEqual(len(next_page["items"]), 1)
+        stranger = replace(next_query, author_id=8)
+        with self.assertRaisesRegex(DecisionRejected, "assignment_unavailable"):
+            self.queries.answer(stranger)
+        wrong_kind = replace(next_query, command=replace(next_query.command, kind="assignments",
+                                                          assignment_id=None))
+        with self.assertRaisesRegex(DecisionRejected, "assignment_unavailable"):
+            self.queries.answer(wrong_kind)

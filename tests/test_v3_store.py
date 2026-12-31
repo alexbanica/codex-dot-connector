@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import hashlib
 from pathlib import Path
 from uuid import uuid4
 
@@ -71,6 +72,53 @@ class StoreV3Tests(unittest.TestCase):
         self.v3.db.execute("CREATE TABLE v3_outbox (broken TEXT)")
         with self.assertRaises(StoreError):
             V3Store(self.store, 7)
+
+    def test_beta1_migration_preserves_pending_events(self):
+        command = Command("assignments", str(uuid4()))
+        self.v3.claim(Candidate(5, command=command), grant_id="g", grant_revision="r1")
+        event = self.v3.emit_reply(5, command, "accepted", items=[])
+        self.v3.db.execute("DROP TABLE v3_questions")
+        self.v3.db.execute("DROP TABLE v3_turns")
+        self.v3.db.execute("DROP TABLE v3_sessions")
+        self.v3.db.execute(
+            "CREATE TABLE v3_sessions (session_id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL "
+            "REFERENCES v3_assignments(assignment_id), role TEXT NOT NULL, thread_id TEXT UNIQUE, "
+            "turn_id TEXT, state TEXT NOT NULL, workflow_digest TEXT NOT NULL)"
+        )
+        self.v3.db.execute("UPDATE meta SET value='1/7' WHERE key='v3'")
+        migrated = V3Store(self.store, 7)
+        self.assertEqual(migrated.pending_events()[0]["event_id"], event)
+        self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "2/7")
+        self.assertEqual(migrated.db.execute("SELECT COUNT(*) FROM v3_questions").fetchone()[0], 0)
+
+    def test_persists_session_turn_and_single_question_response(self):
+        command = Command("assignments", str(uuid4()))
+        self.v3.claim(Candidate(5, command=command), grant_id="g", grant_revision="r1")
+        assignment_id, session_id, turn_id = str(uuid4()), str(uuid4()), "turn_1"
+        self.v3.assignment(assignment_id=assignment_id, issue_number=5, grant_id="g", grant_revision="r1",
+                           repository_id="fixture", starting_commit="a" * 40, role="reviewer")
+        self.v3.create_session(session_id=session_id, assignment_id=assignment_id, role="reviewer",
+                               thread_id="thread_1", workflow_digest="b" * 64)
+        self.v3.begin_turn(turn_id=turn_id, session_id=session_id, command_id=str(uuid4()), kind="assign",
+                           instruction_digest=hashlib.sha256(b"inspect").hexdigest())
+        self.assertEqual(self.v3.session_record(session_id)["state"], "running")
+        correlation_id = self.v3.finish_turn(
+            turn_id, state="waiting", outcome='{"kind":"waiting","question":"Which file should I inspect?"}',
+        )
+        response_command = str(uuid4())
+        self.assertTrue(self.v3.reserve_question_response(correlation_id=correlation_id,
+                                                          session_id=session_id, command_id=response_command))
+        self.assertFalse(self.v3.reserve_question_response(correlation_id=correlation_id,
+                                                           session_id=session_id, command_id=str(uuid4())))
+        question = self.v3.db.execute("SELECT state,response_command_id FROM v3_questions").fetchone()
+        self.assertEqual(tuple(question), ("reserved", response_command))
+        self.assertEqual(self.v3.session_record(session_id)["state"], "idle")
+        self.v3.begin_turn(turn_id="turn_2", session_id=session_id, command_id=response_command,
+                           kind="respond", correlation_id=correlation_id,
+                           instruction_digest=hashlib.sha256(b"answer").hexdigest())
+        with self.assertRaises(StoreError):
+            self.v3.begin_turn(turn_id="turn_3", session_id=session_id, command_id=str(uuid4()),
+                               kind="followup", instruction_digest=hashlib.sha256(b"skip question").hexdigest())
 
 
 if __name__ == "__main__":

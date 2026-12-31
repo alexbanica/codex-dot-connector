@@ -63,7 +63,7 @@ class V3Queue:
         if not isinstance(body, str) or len(body.encode("utf-8")) > protocol_v3.MAX_EVENT_BYTES:
             return False
         try:
-            protocol_v3.parse_event(body)
+            protocol_v3.parse_report(body)
         except protocol_v3.ProtocolError:
             return False
         self._require_private()

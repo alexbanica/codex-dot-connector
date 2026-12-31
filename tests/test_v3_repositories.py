@@ -2,6 +2,7 @@ import hashlib
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from connector.adapters.repositories_v3 import RepositoryBroker, RepositoryGrant, RepositoryRegistration, RepositoryError
@@ -24,7 +25,7 @@ class RepositoryBrokerTests(unittest.TestCase):
         subprocess.run(["git", "init", "--bare", str(self.bare)], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(self.source), "push", str(self.bare), "HEAD:refs/heads/main"], check=True, capture_output=True)
         self.registration = RepositoryRegistration("fixture", self.bare.as_uri(), "fixture-provider", frozenset({self.commit}), "write")
-        self.grant = RepositoryGrant("assign1", "fixture", self.commit, frozenset({"read", "write"}), 1)
+        self.grant = RepositoryGrant("assign1", "fixture", self.commit, frozenset({"read"}), 1)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -57,6 +58,34 @@ class RepositoryBrokerTests(unittest.TestCase):
         with self.assertRaises(RepositoryError):
             broker.prepare("assign1", "fixture", self.commit, "write", read_grant)
 
+    def test_readiness_requires_a_private_authorization_header_mount(self):
+        credential = self.root / "read-header"
+        registration = RepositoryRegistration(
+            "fixture", "https://git.example.invalid/team/app.git", "fixture-provider",
+            frozenset({self.commit}), "read", credential,
+        )
+        broker = RepositoryBroker({"fixture": registration}, self.root / "broker", lambda remote, provider: True)
+        self.assertFalse(broker.verify_ready())
+        credential.write_text("Authorization: Bearer fixture-secret\n")
+        credential.chmod(0o600)
+        self.assertTrue(broker.verify_ready())
+        credential.chmod(0o644)
+        self.assertFalse(broker.verify_ready())
+
+    def test_fetch_credential_is_scoped_to_git_process_environment(self):
+        credential = self.root / "read-header"
+        credential.write_text("Authorization: Bearer fixture-secret\n")
+        credential.chmod(0o600)
+        broker = RepositoryBroker({}, self.root / "broker", lambda remote, provider: True)
+        with patch("connector.adapters.repositories_v3.subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = ""
+            broker._git("fetch", "origin", self.commit, credential_file=credential)
+        args, kwargs = run.call_args
+        self.assertNotIn("fixture-secret", " ".join(args[0]))
+        self.assertEqual(kwargs["env"]["GIT_CONFIG_KEY_0"], "http.extraHeader")
+        self.assertEqual(kwargs["env"]["GIT_CONFIG_VALUE_0"], "Authorization: Bearer fixture-secret")
+
     def test_denies_missing_read_action_and_unverified_provider(self):
         broker = RepositoryBroker({"fixture": self.registration}, self.root / "broker",
                                   lambda remote, provider: False)
@@ -85,3 +114,71 @@ class RepositoryBrokerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class FetchServiceTests(unittest.TestCase):
+    def test_unix_client_requires_configured_grant_and_returns_bound_snapshot(self):
+        import io
+        import json
+        from unittest.mock import Mock, patch
+        from connector.adapters.fetch_v3 import RepositoryFetchClient, RepositoryFetchService, FetchServiceError
+        from connector.adapters.repositories_v3 import WorkspaceSnapshot
+
+        class Broker:
+            registrations = {"repo": type("Registration", (), {"allowed_revisions": frozenset({"a" * 40})})()}
+
+            def verify_ready(self):
+                return True
+
+            def prepare(self, assignment_id, repository_id, revision, mode, grant):
+                return WorkspaceSnapshot("workspace_1", Path("/srv/snapshots/workspace_1"), revision,
+                                         repository_id, mode, assignment_id)
+
+        grant = RepositoryGrant("assign_1", "repo", "a" * 40, frozenset({"read"}), 1)
+        service = RepositoryFetchService(Path("/unused.sock"), Broker(), {"assign_1": grant})
+        client = RepositoryFetchClient(Path("/fixture.sock"))
+
+        class Connection:
+            def settimeout(self, timeout):
+                pass
+
+            def connect(self, path):
+                self.path = path
+
+            def sendall(self, payload):
+                self.response = json.dumps(service._dispatch(json.loads(payload))).encode() + b"\n"
+
+            def makefile(self, mode):
+                return io.BytesIO(self.response)
+
+            def close(self):
+                pass
+
+        with patch("connector.adapters.fetch_v3.socket.socket", return_value=Connection()):
+            self.assertTrue(client.readiness())
+            snapshot = client.prepare("assign_1", "repo", "a" * 40)
+            self.assertEqual(snapshot.path, Path("/srv/snapshots/workspace_1"))
+            with self.assertRaises(FetchServiceError):
+                client.prepare("assign_1", "other", "a" * 40)
+
+    def test_github_verifier_rejects_redirects_and_checks_stable_identity(self):
+        import json
+        from unittest.mock import Mock
+        from connector.adapters.fetch_v3 import GitHubProviderVerifier
+
+        with tempfile.TemporaryDirectory() as directory:
+            credential = Path(directory) / "header"
+            credential.write_text("Authorization: Bearer fixture-secret\n")
+            credential.chmod(0o600)
+            verifier = GitHubProviderVerifier({"https://github.com/team/app.git": credential})
+            response = Mock()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            response.status = 200
+            response.geturl.return_value = "https://api.github.com/repos/team/app"
+            response.read.return_value = json.dumps({"id": 12345, "full_name": "team/app"}).encode()
+            verifier.opener.open = Mock(return_value=response)
+            self.assertTrue(verifier("https://github.com/team/app.git", "12345"))
+            request = verifier.opener.open.call_args.args[0]
+            self.assertEqual(request.full_url, "https://api.github.com/repos/team/app")
+            self.assertFalse(verifier("https://evil.example/team/app.git", "12345"))
+            self.assertFalse(verifier("https://github.com/team/app.git", "12346"))

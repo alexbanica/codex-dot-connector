@@ -25,3 +25,15 @@ class WorkflowStageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             digest = stage_workflow(source, 'e1720426a27e48b0df4a8aeab7303522886d29a9', Path(temporary) / 'codex')
             self.assertEqual(len(digest), 64)
+
+    def test_refuses_nonempty_or_symlink_codex_home(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / "codex"
+            home.mkdir()
+            (home / "auth.json").write_text("operator credential")
+            with self.assertRaises(WorkflowError):
+                stage_workflow(Path(temporary), "e1720426a27e48b0df4a8aeab7303522886d29a9", home)
+            link = Path(temporary) / "link"
+            link.symlink_to(home, target_is_directory=True)
+            with self.assertRaises(WorkflowError):
+                stage_workflow(Path(temporary), "e1720426a27e48b0df4a8aeab7303522886d29a9", link)

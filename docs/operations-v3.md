@@ -22,3 +22,23 @@ require an isolation assertion, but no integrated deployment supplies or
 verifies that assertion. Publication also requires a trusted credential broker
 and current grant checks. The V1/V2 configuration and deployment instructions
 remain in the README.
+
+The draft fetch service accepts GitHub HTTPS registrations with a numeric
+provider repository ID. The operator provisions one private credential file
+per registered repository containing a single Authorization header. The
+broker verifies the stable repository identity and requested commit. The
+controller's queue token and the inference service's Codex credentials belong
+in separate mounts outside the fetch service.
+
+RpiInfrastructure should retain the disabled V3 setting and matched images for
+this checkpoint. Future activation requires a versioned launcher and
+configuration validation for the broker and worker endpoints, the pinned
+workflow bundle and role profiles, snapshot and session volumes, resource
+ceilings, and the separated queue, fetch, and inference routes. The fixture
+catalog probe checks the tools advertised by the pinned app server in a
+persistent thread with native integrations disabled. It leaves service
+isolation and restart recovery to separate acceptance checks.
+
+The publication workflow records the tag, checked-out source commit, and
+Buildx digest. An ARM64 image is verified when the registry manifest digest
+matches the recorded output for the tag's publication run.
