@@ -1,0 +1,45 @@
+owner = "example-operator"
+repository = "private-command-queue"
+repository_id = 123456789
+heartbeat_issue = 12
+reporter_user_id = 1001
+allowed_user_ids = [1002]
+allowed_app_ids = [2002]
+v2_enabled = false
+
+[v3]
+enabled = false
+operator_user_ids = [1002]
+operator_app_ids = [2002]
+workflow_bundle_dir = "/var/lib/connector/workflow-bundle"
+workflow_bundle_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+broker_socket_path = "/run/codex-dot/repository-broker.sock"
+max_assignments = 16
+max_live_sessions = 8
+max_queue_size = 64
+cpu_quota_millis = 4000
+memory_limit_mb = 2048
+process_limit = 128
+runtime_limit_seconds = 3600
+disk_limit_mb = 4096
+output_limit_bytes = 1048576
+pi_memory_limit_mb = 8192
+
+[[v3.repositories]]
+repository_id = "example-app"
+canonical_remote = "https://git.example.invalid/team/example-app.git"
+provider_id = "example-provider-42"
+allowed_revisions = ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+access_ceiling = "write"
+
+[[v3.grants]]
+assignment_id = "18357e3d-c1ba-41f0-a166-2623678f147d"
+instruction_sha256 = "1b424e65097d495400994b1e4e320dfe6f59d0b07a34ba9c7118ff6d9b80d5e8"
+repository_id = "example-app"
+starting_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+permitted_roles = ["developer", "code-reviewer"]
+actions = ["read", "write", "pull_request"]
+grant_revision = 1
+authorized_user_id = 1002
+authorized_app_id = 2002
+base_ref = "refs/heads/main"

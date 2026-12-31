@@ -19,7 +19,11 @@ def main():
             controller.initialize(config)
             print("connector_state_initialized")
             return 0
+        controller._require_supported_mode(config)
         token = read_github_token()
+    except controller.ProjectExecutionUnavailable:
+        print("connector_v3_execution_unavailable", file=sys.stderr)
+        return 1
     except (OSError, ValueError):
         print("connector_configuration_error", file=sys.stderr)
         return 1

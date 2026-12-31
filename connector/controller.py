@@ -17,7 +17,17 @@ from .config import ControllerConfig
 _DB_NAME = "connector.sqlite3"
 
 
+class ProjectExecutionUnavailable(RuntimeError):
+    """The deployment lacks the verified V3 execution boundary."""
+
+
+def _require_supported_mode(config: ControllerConfig) -> None:
+    if config.v3.enabled:
+        raise ProjectExecutionUnavailable("V3 execution services are unavailable")
+
+
 def initialize(config: ControllerConfig) -> None:
+    _require_supported_mode(config)
     with ControllerLock(config.state_dir / "controller.lock"):
         path = config.state_dir / _DB_NAME
         Store.initialize(path)
@@ -29,6 +39,7 @@ def initialize(config: ControllerConfig) -> None:
 
 
 def run(config: ControllerConfig, token: str, stop_event: threading.Event) -> None:
+    _require_supported_mode(config)
     with ControllerLock(config.state_dir / "controller.lock"):
         store = Store(config.state_dir / _DB_NAME)
         client = GitHubClient(config.owner, config.repository, token, config.request_timeout)

@@ -1,0 +1,39 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
+
+from connector.adapters.queue_v3 import V3Queue
+from connector.config import V3Config
+
+
+class QueueV3Tests(unittest.TestCase):
+    def setUp(self):
+        self.client = Mock()
+        self.client.base = "https://api.github.com/repos/example/queue"
+        self.client.repository_visibility.return_value = (7, True)
+        self.config = SimpleNamespace(
+            v3=V3Config(enabled=True, operator_user_ids=frozenset({4}), operator_app_ids=frozenset({9})),
+            repository_id=7, heartbeat_issue=1, reporter_user_id=4, shares_reporter_identity=False,
+        )
+
+    def test_admits_verified_original_issue_with_provenance(self):
+        body = '{"version":3,"kind":"assignments","command_id":"' + str(uuid4()) + '"}'
+        issue = {"number": 12, "repository_url": self.client.base, "state": "open",
+                 "user": {"id": 4}, "performed_via_github_app": {"id": 9}, "node_id": "I_1",
+                 "title": "codex-dot-v3: command", "body": body}
+        self.client.open_issues.return_value = [issue]
+        self.client.issue_original_content.return_value = {"title": issue["title"], "body": body,
+            "lastEditedAt": None, "timelineItems": {"totalCount": 0}}
+        result = list(V3Queue(self.client, self.config).candidates())
+        self.assertEqual(len(result), 1)
+        self.assertEqual((result[0].author_id, result[0].app_id), (4, 9))
+
+    def test_disabled_queue_does_not_poll(self):
+        self.config.v3 = V3Config()
+        self.assertEqual(list(V3Queue(self.client, self.config).candidates()), [])
+        self.client.open_issues.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

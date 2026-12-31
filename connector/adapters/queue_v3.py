@@ -1,0 +1,95 @@
+"""Verified private issue queue admission for V3 commands."""
+
+from collections.abc import Iterator
+
+from ..domain.v3 import Candidate
+from . import protocol_v3
+from .github import CommentHistoryUnavailable, GitHubClient, GitHubError
+
+TITLE_PREFIX = "codex-dot-v3:"
+
+
+class V3Queue:
+    def __init__(self, client: GitHubClient, config):
+        self.client, self.config = client, config
+
+    def candidates(self, seen=lambda _number: False) -> Iterator[Candidate]:
+        if not self.config.v3.enabled:
+            return
+        self._require_private()
+        for issue in self.client.open_issues(TITLE_PREFIX):
+            number = issue.get("number")
+            if type(number) is not int or number <= 0 or number == self.config.heartbeat_issue or seen(number):
+                continue
+            if issue.get("repository_url", self.client.base) != self.client.base:
+                continue
+            if "pull_request" in issue:
+                yield Candidate(number, reason="pull_request")
+                continue
+            author = issue.get("user")
+            app = issue.get("performed_via_github_app")
+            author_id = author.get("id") if isinstance(author, dict) else None
+            app_id = app.get("id") if isinstance(app, dict) else None
+            if type(author_id) is not int or author_id not in self.config.v3.operator_user_ids:
+                yield Candidate(number, reason="unauthorized_author")
+                continue
+            if type(app_id) is not int or app_id not in self.config.v3.operator_app_ids:
+                yield Candidate(number, reason="unauthorized_app")
+                continue
+            if issue.get("state") != "open":
+                yield Candidate(number, reason="issue_not_open")
+                continue
+            node_id = issue.get("node_id")
+            if not isinstance(node_id, str) or not node_id:
+                continue
+            try:
+                original = self.client.issue_original_content(number, node_id)
+            except GitHubError:
+                continue
+            if (issue.get("title") != original["title"] or issue.get("body") != original["body"]
+                    or original["lastEditedAt"] is not None
+                    or original["timelineItems"]["totalCount"] != 0
+                    or not original["title"].startswith(TITLE_PREFIX)):
+                yield Candidate(number, reason="edited_issue")
+                continue
+            try:
+                command = protocol_v3.parse_command(issue["body"])
+            except (KeyError, protocol_v3.ProtocolError):
+                yield Candidate(number, reason="invalid_schema")
+            else:
+                yield Candidate(number, command=command, author_id=author_id, app_id=app_id)
+
+    def deliver(self, number: int, body: str) -> bool:
+        if not isinstance(body, str) or len(body.encode("utf-8")) > protocol_v3.MAX_EVENT_BYTES:
+            return False
+        try:
+            protocol_v3.parse_event(body)
+        except protocol_v3.ProtocolError:
+            return False
+        self._require_private()
+        try:
+            for comment in self.client.comments(number):
+                if _matches(comment, body, self.config):
+                    return True
+            self._require_private()
+            if self.client.authenticated_user_id() != self.config.reporter_user_id:
+                raise GitHubError("GitHub credential does not belong to configured reporter")
+            return _matches(self.client.create_comment(number, body), body, self.config)
+        except CommentHistoryUnavailable:
+            return False
+        except GitHubError as error:
+            if error.status in {404, 410, 422}:
+                return False
+            raise
+
+    def _require_private(self):
+        identifier, private = self.client.repository_visibility()
+        if identifier != self.config.repository_id or private is not True:
+            raise GitHubError("GitHub repository identity or privacy could not be verified")
+
+
+def _matches(comment, body, config):
+    user = comment.get("user")
+    return (isinstance(user, dict) and type(user.get("id")) is int
+            and user["id"] == config.reporter_user_id and comment.get("body") == body
+            and (not config.shares_reporter_identity or comment.get("performed_via_github_app") is None))

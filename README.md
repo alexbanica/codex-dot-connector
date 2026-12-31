@@ -8,6 +8,9 @@ Persistent conversational sessions are an explicitly enabled pilot described in
 [Protocol V2](docs/protocol-v2.md). They accept synthetic text only and do not
 provide repository, shell, deployment or host access.
 
+Project assignments are under development in [Protocol V3](docs/protocol-v3.md).
+Project execution remains disabled. See [V3 operations](docs/operations-v3.md).
+
 ## Prepare a private test queue
 
 1. Create a dedicated private repository and open a heartbeat issue. Record the
