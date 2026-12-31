@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import hashlib
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -91,6 +92,43 @@ class StoreV3Tests(unittest.TestCase):
         self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "2/7")
         self.assertEqual(migrated.db.execute("SELECT COUNT(*) FROM v3_questions").fetchone()[0], 0)
 
+    def test_command_candidate_and_operation_identity_survive_dispatch_ack(self):
+        assignment_id, session_id = str(uuid4()), str(uuid4())
+        assign = Command("assign", assignment_id, role="reviewer", repository_id="fixture",
+                         revision="a" * 40, instruction="inspect")
+        original = Candidate(5, command=assign, author_id=4, app_id=9)
+        self.v3.claim(original, grant_id=assignment_id, grant_revision="1")
+        self.v3.assignment(assignment_id=assignment_id, issue_number=5, grant_id=assignment_id,
+                           grant_revision="1", repository_id="fixture", starting_commit="a" * 40,
+                           role="reviewer")
+        self.assertEqual(self.v3.command_candidate(5), original)
+        self.assertEqual(self.v3.command_issue(assignment_id), 5)
+        self.assertFalse(self.v3.global_busy())
+
+        start = self.v3.reserve_operation(original, assignment_id, None, "thread_start")
+        self.assertTrue(self.v3.global_busy())
+        self.assertEqual(self.v3.pending_operation(assignment_id)["command_id"], assignment_id)
+        self.v3.bind_session(assignment_id=assignment_id, session_id=session_id, role="reviewer",
+                             thread_id="thread_1", workflow_digest="b" * 64, expected_intent=start)
+        self.assertFalse(self.v3.global_busy())
+
+        followup_id = str(uuid4())
+        followup = Command("followup", followup_id, assignment_id=assignment_id,
+                           session_id=session_id, instruction="inspect the next file")
+        candidate = Candidate(6, command=followup, author_id=4, app_id=9)
+        self.v3.claim(candidate, grant_id=assignment_id, grant_revision="1")
+        provisional_id = str(uuid4())
+        self.v3.reserve_turn_dispatch(
+            candidate, assignment_id=assignment_id, session_id=session_id, dispatch_id=provisional_id,
+            instruction_digest=hashlib.sha256(b"inspect").hexdigest(),
+        )
+        self.assertEqual(self.v3.pending_operation(assignment_id)["issue_number"], 6)
+        self.v3.bind_turn(assignment_id=assignment_id, session_id=session_id,
+                          dispatch_id=provisional_id, worker_turn_id="turn_1")
+        self.assertIsNone(self.v3.pending_operation(assignment_id))
+        self.assertEqual(self.v3.session_record(session_id)["turn_id"], "turn_1")
+        self.assertTrue(self.v3.global_busy())
+
     def test_persists_session_turn_and_single_question_response(self):
         command = Command("assignments", str(uuid4()))
         self.v3.claim(Candidate(5, command=command), grant_id="g", grant_revision="r1")
@@ -102,9 +140,14 @@ class StoreV3Tests(unittest.TestCase):
         self.v3.begin_turn(turn_id=turn_id, session_id=session_id, command_id=str(uuid4()), kind="assign",
                            instruction_digest=hashlib.sha256(b"inspect").hexdigest())
         self.assertEqual(self.v3.session_record(session_id)["state"], "running")
-        correlation_id = self.v3.finish_turn(
-            turn_id, state="waiting", outcome='{"kind":"waiting","question":"Which file should I inspect?"}',
+        correlation_id = self.v3.finish_assignment_turn(
+            assignment_id=assignment_id, turn_id=turn_id, state="waiting",
+            outcome='{"kind":"waiting","question":"Which file should I inspect?"}',
         )
+        self.assertEqual(self.v3.assignment_record(assignment_id)["state"], "waiting")
+        waiting_event = self.v3.pending_events()[0]
+        self.assertEqual(waiting_event["issue_number"], 5)
+        self.assertEqual(json.loads(waiting_event["body"])["correlation_id"], correlation_id)
         response_command = str(uuid4())
         self.assertTrue(self.v3.reserve_question_response(correlation_id=correlation_id,
                                                           session_id=session_id, command_id=response_command))

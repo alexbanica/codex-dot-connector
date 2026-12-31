@@ -24,9 +24,18 @@ RUN codex --version | grep -Fx 'codex-cli 0.180.0' \
     && groupadd -g 12000 connector \
     && useradd -M -u 12001 -g 12000 -d /tmp controller \
     && useradd -M -u 12002 -g 12000 -d /tmp worker \
+    && useradd -M -u 12003 -g 12000 -d /tmp fetchbroker \
+    && useradd -M -u 12004 -g 12000 -d /tmp projectworker \
+    && useradd -M -u 12005 -g 12000 -d /tmp projectinference \
     && install -d -m 2770 -o 12002 -g 12000 /run/codex-dot \
+    && install -d -m 2750 -o 12005 -g 12000 /run/codex-dot-inference \
     && install -d -m 0700 -o 12001 -g 12000 /var/lib/connector \
-    && install -d -m 0700 -o 12002 -g 12000 /var/lib/codex /var/lib/probe
+    && install -d -m 0700 -o 12003 -g 12000 /var/lib/connector-v3-broker \
+    && install -d -m 2750 -o 12003 -g 12000 /var/lib/connector-v3-broker/snapshots \
+    && install -d -m 0700 -o 12004 -g 12000 /var/lib/connector-v3-workflow \
+    && install -d -m 0700 -o 12002 -g 12000 /var/lib/codex /var/lib/probe \
+    && install -d -m 0500 -o 12005 -g 12000 /var/lib/connector-v3-inference/cwd \
+    && install -d -m 0700 -o 12005 -g 12000 /var/lib/codex-v3
 WORKDIR /app
 COPY connector/ /app/connector/
 USER 12002:12000

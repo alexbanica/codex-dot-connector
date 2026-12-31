@@ -31,14 +31,15 @@ class SessionAdapterTests(unittest.TestCase):
     {'thread':{'id':'thread_1'},'model':'model','reasoningEffort':'high'},
     {'config': {'features': {name: False for name in ('shell_tool','unified_exec','multi_agent','multi_agent_v2','apps','plugins','remote_plugin','browser_use','computer_use','goals','view_image','image_generation','skill_mcp_dependency_install','defer_async_user_messaging','send_message_to_user_async')}, 'mcp_servers': {}, 'web_search': 'disabled', 'plugins': {}, 'apps': None, 'tools': {'experimental_request_user_input': {'enabled': False}}}},
     {'turn':{'id':'turn_1'}},
-    {'thread':{'id':'thread_1','turns':[{'id':'turn_1','status':'completed','items':[{'type':'agentMessage','text':'{"status":"complete"}'}]}]}},
+    {'thread':{'id':'thread_1','turns':[{'id':'turn_1','status':'completed','items':[{'type':'agentMessage','text':'{"kind":"result","status":"complete","summary":"ok","evidence":[]}'}]}]}},
    ]
    policy=RolePolicy('developer','model','high','role rules','0'*64)
    session=V3RoleSession(server,Path(d),policy,isolation_verified=True)
    self.assertEqual(session.create(1),'thread_1')
-   schema={'type':'object','required':['status'],'properties':{'status':{'type':'string'}},'additionalProperties':False}
+   from connector.adapters.app_server_v3 import V3_OUTCOME_SCHEMA
+   schema=V3_OUTCOME_SCHEMA
    self.assertEqual(session.start_turn('do safe work',schema,1),'turn_1')
-   self.assertEqual(session.read_result(1),{'status':'complete'})
+   self.assertEqual(session.read_result(1),{'kind':'result','status':'complete','summary':'ok','evidence':[]})
    params=server.request.call_args_list[2].args[1]
    self.assertEqual(params['outputSchema'],schema)
    self.assertEqual(params['sandboxPolicy'],{'type':'readOnly','networkAccess':False})
@@ -86,14 +87,14 @@ class SessionAdapterTests(unittest.TestCase):
     policy = RolePolicy("developer", "model", "high", "rules", "0" * 64)
     session = V3RoleSession(server, workspace, policy, isolation_verified=True)
     session.create(1)
-    session.start_turn("work", {"type": "object", "properties": {}, "required": [],
-                                "additionalProperties": False}, 1)
+    from connector.adapters.app_server_v3 import V3_OUTCOME_SCHEMA
+    session.start_turn("work", V3_OUTCOME_SCHEMA, 1)
     with self.assertRaises(AppServerError):
      session.read_result(1)
 
- def test_rejects_unsupported_nested_schema(self):
-  from connector.adapters.app_server_v3 import _validate_schema_definition
-  with self.assertRaises(AppServerError):_validate_schema_definition({'type':'object','properties':{'nested':{'type':'object','properties':{}}},'required':[],'additionalProperties':False})
+ def test_accepts_fixed_nested_outcome_schema(self):
+  from connector.adapters.app_server_v3 import _validate_schema_definition, V3_OUTCOME_SCHEMA
+  _validate_schema_definition(V3_OUTCOME_SCHEMA)
 
 class DynamicToolTests(unittest.TestCase):
  def test_catalog_dispatch_binds_call_to_current_thread_and_turn(self):
@@ -110,7 +111,8 @@ class DynamicToolTests(unittest.TestCase):
    policy=RolePolicy('developer','model','high','rules','0'*64)
    session=V3RoleSession(server,workspace,policy,isolation_verified=True)
    session.create(1)
-   session.start_turn('read files',{'type':'object','properties':{},'required':[],'additionalProperties':False},1)
+   from connector.adapters.app_server_v3 import V3_OUTCOME_SCHEMA
+   session.start_turn('read files',V3_OUTCOME_SCHEMA,1)
    params=server.request.call_args_list[0].args[1]
    self.assertEqual([tool['name'] for tool in params['dynamicTools']],['list_files','read_file','search_text'])
    reader=Mock()
@@ -138,3 +140,51 @@ class DynamicToolTests(unittest.TestCase):
    params=server.request.call_args_list[1].args[1]
    self.assertEqual(params['threadId'],'thread_1')
    self.assertEqual(params['threadId'],'thread_1')
+
+
+class ProjectWorkerTests(unittest.TestCase):
+ def test_assignment_and_followup_reuse_one_thread_and_snapshot_binding(self):
+  import hashlib
+  import uuid
+  from unittest.mock import Mock, patch
+  from connector.worker_v3 import ProjectWorker
+  with tempfile.TemporaryDirectory() as temporary:
+   root=Path(temporary)
+   workflow=root/'workflow'
+   (workflow/'skills').mkdir(parents=True)
+   (workflow/'agents').mkdir()
+   role_path=workflow/'agents'/'developer.toml'
+   role_path.write_text('name="developer"\nmodel="model"\ndeveloper_instructions="Read only"\n')
+   snapshots=root/'snapshots';snapshots.mkdir()
+   assignment=str(uuid.uuid4());repo='example-app';commit='a'*40
+   workspace_id=hashlib.sha256(f'{assignment}\0{repo}\0{commit}'.encode()).hexdigest()
+   workspace=snapshots/workspace_id
+   workspace.mkdir();(workspace/'README.md').write_text('fixture')
+   workspace.chmod(0o500);(workspace/'README.md').chmod(0o400)
+   marker=workspace.with_name(workspace.name+'.commit')
+   marker.write_text(commit);marker.chmod(0o400)
+   worker=ProjectWorker(workflow_home=workflow,snapshot_root=snapshots,
+                        profile_digest='b'*64,allowed_roles={'developer':'c'*64},
+                        grants={assignment:(repo,commit)})
+   worker.readiness=Mock(return_value={'ready':True})
+   with patch('connector.worker_v3.V3AppServer') as app_class, \
+        patch('connector.worker_v3.V3RoleSession') as session_class, \
+        patch('connector.worker_v3.SnapshotReader'):
+    app=app_class.return_value
+    session=session_class.return_value
+    session.create.return_value='thread_1'
+    session.start_turn.side_effect=['turn_1','turn_2']
+    started=worker.request({'version':3,'assignment_id':assignment,'workspace_id':workspace_id,
+                            'operation':'thread_start','payload':{'role':'developer'}})
+    first=worker.request({'version':3,'assignment_id':assignment,'workspace_id':workspace_id,
+                          'operation':'turn_start','payload':{'role':'developer','thread_id':'thread_1',
+                          'instruction':'Inspect README','dispatch_id':str(uuid.uuid4())}})
+    second=worker.request({'version':3,'assignment_id':assignment,'workspace_id':workspace_id,
+                           'operation':'turn_start','payload':{'role':'developer','thread_id':'thread_1',
+                           'instruction':'Now inspect the license','dispatch_id':str(uuid.uuid4())}})
+   self.assertEqual(started['thread_id'],'thread_1')
+   self.assertEqual(first['turn_id'],'turn_1')
+   self.assertEqual(second['turn_id'],'turn_2')
+   self.assertEqual(session.create.call_count,1)
+   self.assertEqual(session.start_turn.call_count,2)
+   self.assertEqual(app.register_v3_dispatcher.call_count,1)

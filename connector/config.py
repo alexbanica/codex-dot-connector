@@ -65,6 +65,12 @@ class AssignmentGrantV3:
 
 
 @dataclass(frozen=True, slots=True)
+class RoleProfileV3:
+    role: str
+    definition_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class V3Config:
     enabled: bool = False
     operator_user_ids: frozenset[int] = frozenset()
@@ -74,6 +80,9 @@ class V3Config:
     workflow_bundle_dir: Path | None = None
     workflow_bundle_sha256: str | None = None
     broker_socket_path: Path | None = None
+    worker_socket_path: Path | None = None
+    workflow_revision: str | None = None
+    role_profiles: tuple[RoleProfileV3, ...] = ()
     max_assignments: int = 16
     max_live_sessions: int = 8
     max_queue_size: int = 64
@@ -92,6 +101,10 @@ class V3Config:
     @property
     def grant_map(self):
         return {grant.assignment_id: grant for grant in self.grants}
+
+    @property
+    def role_profile_map(self):
+        return {profile.role: profile for profile in self.role_profiles}
 
 
 def _positive_id(value):
@@ -155,6 +168,7 @@ def _parse_v3(value):
     allowed = {
         "enabled", "operator_user_ids", "operator_app_ids", "repositories", "grants",
         "workflow_bundle_dir", "workflow_bundle_sha256", "broker_socket_path",
+        "worker_socket_path", "workflow_revision", "role_profiles",
         "max_assignments", "max_live_sessions", "max_queue_size", "cpu_quota_millis",
         "memory_limit_mb", "process_limit", "runtime_limit_seconds", "disk_limit_mb",
         "output_limit_bytes", "pi_memory_limit_mb",
@@ -170,10 +184,47 @@ def _parse_v3(value):
         raise ValueError("invalid_config")
     bundle_dir = _absolute_path(value.get("workflow_bundle_dir"))
     socket_path = _absolute_path(value.get("broker_socket_path"))
+    worker_socket_path = _absolute_path(value.get("worker_socket_path"))
+    role_names = {
+        "architect", "code-reviewer", "contract-reviewer", "default", "developer",
+        "diagnostician", "documentation-writer", "explorer", "plan-readiness-reviewer",
+        "qa-agent", "security-reviewer",
+    }
+    workflow_revision = value.get("workflow_revision")
+    if workflow_revision is not None and (
+        not isinstance(workflow_revision, str)
+        or re.fullmatch(r"[0-9a-f]{40}", workflow_revision) is None
+    ):
+        raise ValueError("invalid_config")
+    if enabled and workflow_revision is None:
+        raise ValueError("invalid_config")
+    role_rows = value.get("role_profiles", [])
+    if not isinstance(role_rows, list) or len(role_rows) > len(role_names):
+        raise ValueError("invalid_config")
+    role_profiles = []
+    configured_roles = set()
+    for row in role_rows:
+        if (not isinstance(row, dict) or row.keys() != {"role", "definition_sha256"}
+                or not isinstance(row["role"], str) or row["role"] not in role_names
+                or row["role"] in configured_roles
+                or not isinstance(row["definition_sha256"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", row["definition_sha256"]) is None):
+            raise ValueError("invalid_config")
+        role_profiles.append(RoleProfileV3(row["role"], row["definition_sha256"]))
+        configured_roles.add(row["role"])
+    if enabled and not role_profiles:
+        raise ValueError("invalid_config")
     bundle_digest = value.get("workflow_bundle_sha256")
     if bundle_digest is not None and (not isinstance(bundle_digest, str) or re.fullmatch(r"[0-9a-f]{64}", bundle_digest) is None):
         raise ValueError("invalid_config")
-    if enabled and (bundle_dir is None or socket_path is None or bundle_digest is None):
+    if enabled and (bundle_dir is None or socket_path is None or worker_socket_path is None
+                    or bundle_digest is None):
+        raise ValueError("invalid_config")
+    if enabled and (
+        bundle_dir != Path("/var/lib/connector-v3-workflow")
+        or socket_path != Path("/run/codex-dot/repository-broker.sock")
+        or worker_socket_path != Path("/run/codex-dot/worker-v3.sock")
+    ):
         raise ValueError("invalid_config")
 
     repository_rows = value.get("repositories", [])
@@ -193,7 +244,10 @@ def _parse_v3(value):
         if enabled and not row["canonical_remote"].startswith("https://"):
             raise ValueError("invalid_config")
         credential_file = _absolute_path(row.get("credential_file"))
-        if enabled and credential_file is None:
+        if enabled and (
+            credential_file is None
+            or not credential_file.is_relative_to(Path("/run/secrets/v3-repositories"))
+        ):
             raise ValueError("invalid_config")
         registration = RepositoryRegistration(row["repository_id"], row["canonical_remote"],
                                               row["provider_id"], frozenset(revisions), row["access_ceiling"],
@@ -230,6 +284,7 @@ def _parse_v3(value):
                 or not isinstance(roles, list) or not roles
                 or not all(isinstance(role, str) for role in roles) or len(set(roles)) != len(roles)
                 or not set(roles) <= roles_allowed or not isinstance(actions, list) or not actions
+                or enabled and not set(roles) <= configured_roles
                 or not all(isinstance(action, str) for action in actions)
                 or len(set(actions)) != len(actions) or not set(actions) <= actions_allowed
                 or "read" not in actions or "write" in actions and registration.access_ceiling != "write"
@@ -264,8 +319,20 @@ def _parse_v3(value):
         limits[name] = number
     if limits["max_live_sessions"] > limits["max_assignments"] or limits["max_assignments"] > limits["max_queue_size"]:
         raise ValueError("invalid_config")
-    return V3Config(enabled, user_ids, app_ids, tuple(repositories), tuple(grants), bundle_dir,
-                    bundle_digest, socket_path, **limits)
+    return V3Config(
+        enabled=enabled,
+        operator_user_ids=user_ids,
+        operator_app_ids=app_ids,
+        repositories=tuple(repositories),
+        grants=tuple(grants),
+        workflow_bundle_dir=bundle_dir,
+        workflow_bundle_sha256=bundle_digest,
+        broker_socket_path=socket_path,
+        worker_socket_path=worker_socket_path,
+        workflow_revision=workflow_revision,
+        role_profiles=tuple(role_profiles),
+        **limits,
+    )
 
 
 def _optional_ids(values):

@@ -8,6 +8,7 @@ import re
 import socket
 import socketserver
 import stat
+import struct
 import threading
 import urllib.error
 import urllib.request
@@ -15,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .repositories_v3 import RepositoryBroker, RepositoryError, RepositoryGrant, WorkspaceSnapshot
+from .limits_v3 import INFERENCE_DISK_MIB, MIB, filesystem_ceiling
 
 _MAX_MESSAGE = 16384
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
@@ -81,10 +83,13 @@ class GitHubProviderVerifier:
 class RepositoryFetchService:
     """Serve readiness and pinned snapshot requests from the private broker socket."""
 
-    def __init__(self, socket_path: Path, broker: RepositoryBroker, grants: dict[str, RepositoryGrant]):
+    def __init__(self, socket_path: Path, broker: RepositoryBroker, grants: dict[str, RepositoryGrant],
+                 *, controller_uid: int | None = None, disk_limit_mb: int | None = None):
         self.socket_path = Path(socket_path)
         self.broker = broker
         self.grants = dict(grants)
+        self.controller_uid = controller_uid
+        self.disk_limit_mb = disk_limit_mb
         self._server = None
         self._prepare_lock = threading.Lock()
 
@@ -105,9 +110,17 @@ class RepositoryFetchService:
             if item.credential_file is not None
         })
         broker = RepositoryBroker(registrations, root, verifier)
-        return cls(config.broker_socket_path, broker, grants)
+        return cls(config.broker_socket_path, broker, grants, controller_uid=12001,
+                   disk_limit_mb=config.disk_limit_mb)
 
     def readiness(self) -> bool:
+        if self.disk_limit_mb is not None:
+            try:
+                paths = (self.broker.root, self.broker.root / "snapshots")
+                if filesystem_ceiling(paths) > (self.disk_limit_mb - INFERENCE_DISK_MIB) * MIB:
+                    return False
+            except OSError:
+                return False
         return (self.broker.verify_ready() and bool(self.grants)
                 and all(grant.actions == {"read"}
                         and grant.repository_id in self.broker.registrations
@@ -125,6 +138,15 @@ class RepositoryFetchService:
             timeout = 5
 
             def handle(self):
+                if owner.controller_uid is not None:
+                    try:
+                        authentication = self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                                 struct.calcsize("3i"))
+                        _, peer_uid, _ = struct.unpack("3i", authentication)
+                    except (AttributeError, OSError, struct.error):
+                        return
+                    if peer_uid != owner.controller_uid:
+                        return
                 raw = self.rfile.readline(_MAX_MESSAGE + 1)
                 if len(raw) > _MAX_MESSAGE or not raw.endswith(b"\n"):
                     self._reply({"ok": False, "error": "invalid_request"})
@@ -173,6 +195,8 @@ class RepositoryFetchService:
         if grant is None or grant.repository_id != repository_id or grant.starting_commit != revision:
             raise FetchServiceError("grant mismatch")
         with self._prepare_lock:
+            if self.disk_limit_mb is not None and not self.readiness():
+                raise FetchServiceError("broker resource limits are unavailable")
             snapshot = self.broker.prepare(assignment_id, repository_id, revision, "read", grant)
         return {"ok": True, "snapshot": _snapshot_json(snapshot)}
 
@@ -180,9 +204,10 @@ class RepositoryFetchService:
 class RepositoryFetchClient:
     """Typed caller for the controller-to-broker Unix socket boundary."""
 
-    def __init__(self, socket_path: Path, timeout: float = 10):
+    def __init__(self, socket_path: Path, timeout: float = 10, *, expected_uid: int | None = None):
         self.socket_path = Path(socket_path)
         self.timeout = timeout
+        self.expected_uid = expected_uid
 
     def readiness(self) -> bool:
         response = self._request({"version": 3, "operation": "readiness"})
@@ -214,6 +239,11 @@ class RepositoryFetchClient:
         connection.settimeout(self.timeout)
         try:
             connection.connect(str(self.socket_path))
+            if self.expected_uid is not None:
+                credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                    struct.calcsize("3i"))
+                if struct.unpack("3i", credentials)[1] != self.expected_uid:
+                    raise FetchServiceError("broker service identity mismatch")
             connection.sendall(payload)
             with connection.makefile("rb") as stream:
                 raw = stream.readline(_MAX_MESSAGE + 1)

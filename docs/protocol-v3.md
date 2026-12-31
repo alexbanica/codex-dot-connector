@@ -1,14 +1,10 @@
 # V3 project assignment protocol
 
-V3 is under development. The controller rejects an explicit V3 opt-in before
-opening the ledger or reading the queue credential. The V1 and V2 protocols
-remain available through their existing entry points.
-
-The command and event codecs and repository, queue, ledger, role and publication
-adapters are isolated draft components. The controller does not connect them to
-a V3 assignment lifecycle, worker service or publication credential broker.
-These examples document the draft wire format. They cannot be submitted through
-the running controller.
+V3 is a read-only profile. The controller requires verified broker and
+isolated worker readiness, then verifies the private queue and reporter
+identity before polling V3 commands. The V1 and V2 protocols retain their
+existing entry points. Project write, approval and publication commands
+are outside this profile.
 
 The V3 queue adapter is written to recognize ordinary issues with the title
 prefix `codex-dot-v3:` in a verified private repository. It independently

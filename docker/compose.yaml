@@ -19,10 +19,12 @@ services:
     command: [python, -m, connector, run]
     stop_grace_period: 90s
     mem_limit: "${CONTROLLER_MEMORY:-1g}"
+    pids_limit: 64
+    cpus: 1.0
     networks: [github]
     volumes:
       - state:/var/lib/connector
-      - ipc:/run/codex-dot:ro
+      - ipc:/run/codex-dot
       - type: bind
         source: "${CONNECTOR_CONFIG:?set CONNECTOR_CONFIG}"
         target: /etc/connector/config.toml
@@ -37,13 +39,61 @@ services:
       HOME: /tmp
       CODEX_HOME: /var/lib/codex
     command: [python, -m, connector.worker]
-    mem_limit: "${WORKER_MEMORY:-7g}"
+    mem_limit: "${WORKER_MEMORY:-4g}"
+    pids_limit: 128
+    cpus: 4.0
     networks: [openai]
     volumes:
       - codex:/var/lib/codex
       - probe:/var/lib/probe
       - ipc:/run/codex-dot
     stop_grace_period: 90s
+  worker-v3:
+    <<: *runtime
+    profiles: [v3]
+    user: "12004:12000"
+    environment:
+      HOME: /tmp
+      CODEX_DOT_V3_INFERENCE_SOCKET: /run/codex-dot-inference/app-server.sock
+      CODEX_DOT_V3_WORKFLOW_ROOT: /var/lib/connector-v3-workflow
+      CODEX_DOT_V3_SNAPSHOT_ROOT: /var/lib/connector-v3-snapshots
+      CODEX_DOT_V3_WORKER_SOCKET: /run/codex-dot/worker-v3.sock
+      CODEX_DOT_V3_WORKFLOW_DIGEST: "${V3_WORKFLOW_BUNDLE_SHA256:-}"
+    command: [python, -m, connector.worker_v3]
+    mem_limit: "${V3_WORKER_MEMORY:-512m}"
+    pids_limit: 32
+    cpus: 2.0
+    network_mode: none
+    volumes:
+      - ipc:/run/codex-dot
+      - inference-ipc:/run/codex-dot-inference:ro
+      - workflow-bundle:/var/lib/connector-v3-workflow:ro
+      - snapshots:/var/lib/connector-v3-snapshots:ro
+      - type: bind
+        source: "${CONNECTOR_CONFIG:?set CONNECTOR_CONFIG}"
+        target: /etc/connector/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+    stop_grace_period: 90s
+  inference-v3:
+    <<: *runtime
+    profiles: [v3]
+    user: "12005:12000"
+    environment:
+      HOME: /tmp
+      CODEX_HOME: /var/lib/codex-v3
+    command: [python, -m, connector.adapters.inference_v3, serve, /run/codex-dot-inference/app-server.sock]
+    mem_limit: "${V3_INFERENCE_MEMORY:-1536m}"
+    pids_limit: 96
+    cpus: 2.0
+    networks: [openai]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+      - /var/lib/connector-v3-inference/cwd:rw,noexec,nosuid,nodev,size=4m,mode=0700,uid=12005,gid=12000
+    volumes:
+      - codex-v3:/var/lib/codex-v3
+      - inference-ipc:/run/codex-dot-inference
   login:
     <<: *runtime
     profiles: [operator]
@@ -52,18 +102,86 @@ services:
       HOME: /tmp
       CODEX_HOME: /var/lib/codex
     command: [codex, login, --device-auth]
-    mem_limit: "${WORKER_MEMORY:-7g}"
+    mem_limit: "${WORKER_MEMORY:-4g}"
     networks: [openai]
     volumes:
       - codex:/var/lib/codex
+  login-v3:
+    <<: *runtime
+    profiles: [v3-operator]
+    user: "12005:12000"
+    environment:
+      HOME: /tmp
+      CODEX_HOME: /var/lib/codex-v3
+    command: [codex, login, --device-auth]
+    mem_limit: "${V3_INFERENCE_MEMORY:-1536m}"
+    networks: [openai]
+    volumes:
+      - codex-v3:/var/lib/codex-v3
+  stage-v3-workflow:
+    <<: *runtime
+    profiles: [v3-operator]
+    user: "12004:12000"
+    environment:
+      HOME: /tmp
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: /run/v3-workflow-source
+    command: [python, -m, connector, stage-v3-workflow]
+    network_mode: none
+    mem_limit: 512m
+    pids_limit: 64
+    volumes:
+      - workflow-bundle:/var/lib/connector-v3-workflow
+      - type: bind
+        source: "${V3_WORKFLOW_SOURCE:-/dev/null}"
+        target: /run/v3-workflow-source
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${CONNECTOR_CONFIG:?set CONNECTOR_CONFIG}"
+        target: /etc/connector/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+  fetch-broker:
+    <<: *runtime
+    profiles: [v3]
+    user: "12003:12000"
+    environment:
+      HOME: /tmp
+      CONNECTOR_V3_BROKER_ROOT: /var/lib/connector-v3-broker
+    command: [python, -m, connector, broker-v3]
+    mem_limit: "${BROKER_MEMORY:-1g}"
+    pids_limit: 64
+    cpus: 1.0
+    networks: [github]
+    volumes:
+      - broker-data:/var/lib/connector-v3-broker
+      - snapshots:/var/lib/connector-v3-broker/snapshots
+      - ipc:/run/codex-dot
+      - repository-credentials:/run/secrets/v3-repositories:ro
+      - type: bind
+        source: "${CONNECTOR_CONFIG:?set CONNECTOR_CONFIG}"
+        target: /etc/connector/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
 secrets:
   github_token:
     file: "${GITHUB_TOKEN_FILE:?set GITHUB_TOKEN_FILE}"
 volumes:
   state:
   ipc:
+  inference-ipc:
   codex:
   probe:
+  broker-data:
+  workflow-bundle:
+  repository-credentials:
+  snapshots:
+  codex-v3:
 networks:
   github:
   openai:

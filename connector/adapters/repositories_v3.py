@@ -183,18 +183,18 @@ class RepositoryBroker:
                         raise RepositoryError("snapshot entry unavailable")
                     with source, target.open("xb") as output:
                         shutil.copyfileobj(source, output, length=65536)
-                    target.chmod(0o500 if item.mode & 0o111 else 0o400)
+                    target.chmod(0o440)
             if process.wait(timeout=60) != 0:
                 raise RepositoryError("snapshot export failed")
             for directory in sorted((candidate for candidate in staging.rglob("*") if candidate.is_dir()),
                                     key=lambda candidate: len(candidate.parts), reverse=True):
-                directory.chmod(0o500)
+                directory.chmod(0o550)
             marker = path.with_name(path.name + ".commit")
             marker_tmp = marker.with_name(marker.name + f".{os.getpid()}.tmp")
             marker_tmp.write_text(revision, encoding="ascii")
-            marker_tmp.chmod(0o400)
+            marker_tmp.chmod(0o440)
             os.replace(marker_tmp, marker)
-            staging.chmod(0o500)
+            staging.chmod(0o550)
             os.rename(staging, path)
         except (tarfile.TarError, OSError, subprocess.SubprocessError):
             raise RepositoryError("snapshot export invalid") from None

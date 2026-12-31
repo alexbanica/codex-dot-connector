@@ -228,6 +228,8 @@ def admit_assignment(ledger, candidate, config, queued_count):
     with ledger.transaction():
         if queued_count() >= config.max_queue_size:
             raise DecisionRejected("assignment_queue_full")
+        if ledger.open_assignment_count() >= config.max_assignments:
+            raise DecisionRejected("assignment_capacity_full")
         if not ledger.claim(candidate, grant_id=grant.assignment_id, grant_revision=revision):
             return False
         ledger.assignment(
@@ -333,3 +335,429 @@ class AssignmentQueries:
         if command.kind == "result" and assignment["result"] is not None:
             return {"assignment": self._snapshot(assignment), "outcome": json.loads(assignment["result"])}
         raise DecisionRejected("assignment_unavailable")
+
+
+class ProjectLifecycle:
+    """Coordinate queue admission and durable effects for one project turn at a time."""
+
+    _READS = frozenset({"assignments", "sessions", "inspect", "result"})
+    _CONTINUATIONS = frozenset({"followup", "respond"})
+
+    def __init__(self, ledger, queue, broker, worker, current_config, stop_event):
+        self.ledger = ledger
+        self.queue = queue
+        self.broker = broker
+        self.worker = worker
+        self.current_config = current_config
+        self.bound_profile = current_config()
+        self.stop_event = stop_event
+        self.queries = AssignmentQueries(ledger, current_config)
+
+    def _ready(self):
+        try:
+            config = self.current_config()
+            return bool(config.enabled and self.broker.readiness()
+                        and self.worker.readiness(config).get("ready") is True)
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def _authority(self, candidate, assignment):
+        try:
+            return self.queries._authorize(assignment, candidate)
+        except (DecisionRejected, OSError, RuntimeError, ValueError):
+            raise DecisionRejected("assignment_unavailable") from None
+
+    def _reply(self, candidate, status, *, grant=None, fields=None):
+        with self.ledger.transaction():
+            if status == "unavailable":
+                inserted = self.ledger.reject_command(candidate)
+            else:
+                inserted = self.ledger.claim(
+                    candidate, grant_id=grant.assignment_id if grant else None,
+                    grant_revision=str(grant.grant_revision) if grant else None,
+                )
+            if inserted:
+                self.ledger.emit_reply(candidate.issue_number, candidate.command, status, **(fields or {}))
+
+    def _query(self, candidate):
+        try:
+            fields = self.queries.answer(candidate)
+        except DecisionRejected:
+            self._reply(candidate, "unavailable")
+        else:
+            self._reply(candidate, "accepted", fields=fields)
+
+    def _assign(self, candidate):
+        if not candidate.command.instruction:
+            self._reply(candidate, "unavailable")
+            return
+        try:
+            admit_assignment(self.ledger, candidate, self.current_config(), self.ledger.queued_count)
+        except DecisionRejected:
+            self._reply(candidate, "unavailable")
+
+    @staticmethod
+    def _worker_identity(reply, key):
+        import re
+
+        value = reply.get(key) if isinstance(reply, dict) else None
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
+            raise DecisionRejected("worker_identity_unverified")
+        return value
+
+    def _worker_request(self, assignment, operation, payload):
+        reply = self.worker.request(assignment["assignment_id"], assignment["workspace_id"], operation, {
+            "role": assignment["owner_role"], **payload,
+        })
+        profile = self.bound_profile.role_profile_map.get(assignment["owner_role"])
+        if (profile is None or not isinstance(reply, dict)
+                or reply.get("role_digest") != profile.definition_sha256
+                or any(reply.get(key) != payload[key] for key in ("thread_id", "turn_id", "dispatch_id")
+                       if key in payload)):
+            raise DecisionRejected("worker_binding_unverified")
+        return reply
+
+    def busy(self):
+        return self.ledger.global_busy()
+
+    def poll(self, *, legacy_busy):
+        if self.stop_event.is_set():
+            return
+        if not self._ready():
+            if self.busy():
+                try:
+                    self._reconcile()
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            return
+        self.queue.verify_reporter()
+        self._reconcile()
+        for candidate in self.queue.candidates(self.ledger.seen):
+            if self.stop_event.is_set() or not self._ready():
+                return
+            command = candidate.command
+            if command is None:
+                continue
+            if command.kind == "assign":
+                self._assign(candidate)
+            elif command.kind in self._READS:
+                self._query(candidate)
+            elif command.kind in self._CONTINUATIONS:
+                if not legacy_busy and not self.busy():
+                    self._continue(candidate)
+            elif command.kind == "interrupt":
+                self._interrupt(candidate)
+        if not legacy_busy and not self.busy() and not self.stop_event.is_set():
+            queued = self.ledger.queued_assignments()
+            if queued:
+                self._start_assignment(queued[0])
+        self._deliver()
+
+    def _emit(self, assignment, state, *, candidate=None, session=None, **fields):
+        self.ledger.emit(
+            assignment["command_issue"], assignment_id=assignment["assignment_id"],
+            repository_id=assignment["repository_id"], starting_commit=assignment["starting_commit"],
+            state=state, command_id=candidate.command.command_id if candidate else None,
+            session_id=session["session_id"] if session else None, **fields,
+        )
+
+    def _uncertain(self, assignment, intent, candidate, session=None):
+        with self.ledger.transaction():
+            self.ledger.reconcile_intent(assignment["assignment_id"], expected_intent=intent,
+                                         observed_state="uncertain")
+            self._emit(assignment, "uncertain", candidate=candidate, session=session,
+                       reason_code="worker_effect_unverified")
+
+    def _start_assignment(self, assignment):
+        identifier = assignment["assignment_id"]
+        candidate = self.ledger.assignment_origin(identifier)
+        if candidate is None or not self._ready():
+            return
+        try:
+            self._authority(candidate, assignment)
+        except DecisionRejected:
+            self.ledger.transition(identifier, "blocked", reason="grant_unavailable")
+            return
+        sessions = self.ledger.assignment_sessions(identifier, limit=1)
+        if sessions:
+            self._start_turn(assignment, sessions[0], candidate, claimed=True)
+            return
+        config = self.current_config()
+        if self.ledger.live_session_count() >= config.max_live_sessions:
+            return
+        try:
+            snapshot = self.broker.prepare(identifier, assignment["repository_id"], assignment["starting_commit"])
+        except (OSError, RuntimeError, ValueError):
+            return
+        if not self._ready():
+            return
+        try:
+            self._authority(candidate, assignment)
+        except DecisionRejected:
+            return
+        with self.ledger.transaction():
+            self.ledger.set_workspace(identifier, snapshot.workspace_id)
+            intent = self.ledger.reserve_operation(candidate, identifier, None, "thread_start")
+            self._emit(assignment, "progress", candidate=candidate, summary="Snapshot verified")
+        assignment = self.ledger.assignment_record(identifier)
+        try:
+            reply = self._worker_request(assignment, "thread_start", {})
+            thread_id = self._worker_identity(reply, "thread_id")
+        except (OSError, RuntimeError, ValueError):
+            self._uncertain(assignment, intent, candidate)
+            return
+        self.ledger.bind_session(
+            assignment_id=identifier, session_id=self._session_identifier(identifier), role=assignment["owner_role"],
+            thread_id=thread_id, workflow_digest=config.workflow_bundle_sha256, expected_intent=intent,
+        )
+        self._start_turn(self.ledger.assignment_record(identifier),
+                         self.ledger.session_record(self._session_identifier(identifier)),
+                         candidate, claimed=True)
+
+    @staticmethod
+    def _session_identifier(assignment_id):
+        from uuid import UUID
+
+        # A local session identity must be reproducible after losing a create receipt.
+        raw = sha256(f"codex-dot-v3/session/{assignment_id}".encode()).digest()[:16]
+        return str(UUID(bytes=raw, version=4))
+
+    def _continue(self, candidate):
+        command = candidate.command
+        assignment = self.ledger.assignment_record(command.assignment_id)
+        try:
+            grant = self._authority(candidate, assignment)
+        except DecisionRejected:
+            self._reply(candidate, "unavailable")
+            return
+        sessions = self.ledger.assignment_sessions(command.assignment_id, limit=1)
+        session = sessions[0] if sessions else None
+        if (session is None or session["session_id"] != command.session_id
+                or session["workflow_digest"] != self.current_config().workflow_bundle_sha256
+                or (command.kind == "followup" and (session["state"] != "idle"
+                    or assignment["state"] != "completed"))
+                or (command.kind == "respond" and (session["state"] != "waiting"
+                    or session["correlation_id"] != command.correlation_id))):
+            self._reply(candidate, "unavailable")
+            return
+        self._start_turn(assignment, session, candidate, claimed=False, grant=grant)
+
+    def _start_turn(self, assignment, session, candidate, *, claimed, grant=None):
+        from uuid import uuid4
+
+        if not self._ready() or self.stop_event.is_set():
+            return
+        try:
+            self._authority(candidate, assignment)
+        except DecisionRejected:
+            return
+        command = candidate.command
+        identifier, session_id = assignment["assignment_id"], session["session_id"]
+        dispatch_id = str(uuid4())
+        instruction = command.instruction or ""
+        with self.ledger.transaction():
+            if not claimed and not self.ledger.claim(
+                    candidate, grant_id=grant.assignment_id, grant_revision=str(grant.grant_revision)):
+                return
+            if command.kind == "respond" and not self.ledger.reserve_question_response(
+                    correlation_id=command.correlation_id, session_id=session_id, command_id=command.command_id):
+                self.ledger.emit_reply(candidate.issue_number, command, "unavailable")
+                return
+            self.ledger.reserve_turn_dispatch(
+                candidate, assignment_id=identifier, session_id=session_id, dispatch_id=dispatch_id,
+                instruction_digest=sha256(instruction.encode()).hexdigest(), correlation_id=command.correlation_id,
+            )
+            intent = self.ledger.assignment_record(identifier)["effect_intent"]
+            self._emit(assignment, "progress", candidate=candidate, session=session,
+                       summary="Turn dispatch reserved")
+        try:
+            reply = self._worker_request(assignment, "turn_start", {
+                "thread_id": session["thread_id"], "instruction": instruction, "dispatch_id": dispatch_id,
+                **({"previous_turn_id": session["turn_id"]} if session["turn_id"] is not None else {}),
+            })
+            turn_id = self._worker_identity(reply, "turn_id")
+        except (OSError, RuntimeError, ValueError):
+            self._uncertain(assignment, intent, candidate, session)
+            return
+        with self.ledger.transaction():
+            self.ledger.bind_turn(assignment_id=identifier, session_id=session_id,
+                                  dispatch_id=dispatch_id, worker_turn_id=turn_id)
+            self.ledger.emit_reply(candidate.issue_number, command, "accepted")
+            self._emit(assignment, "progress", candidate=candidate, session=session,
+                       turn_id=turn_id, summary="Worker acknowledged turn")
+
+    def _interrupt(self, candidate):
+        command = candidate.command
+        assignment = self.ledger.assignment_record(command.assignment_id)
+        try:
+            grant = self._authority(candidate, assignment)
+        except DecisionRejected:
+            self._reply(candidate, "unavailable")
+            return
+        session = self.ledger.session_record(command.session_id)
+        if (session is None or session["assignment_id"] != command.assignment_id
+                or session["state"] != "running" or session["turn_id"] != command.turn_id
+                or assignment["effect_intent"] is not None):
+            self._reply(candidate, "unavailable")
+            return
+        with self.ledger.transaction():
+            if not self.ledger.claim(candidate, grant_id=grant.assignment_id,
+                                     grant_revision=str(grant.grant_revision)):
+                return
+            intent = self.ledger.reserve_operation(candidate, command.assignment_id, command.session_id,
+                                                   "turn_interrupt")
+        try:
+            self._worker_request(assignment, "turn_interrupt", {
+                "thread_id": session["thread_id"], "turn_id": command.turn_id,
+            })
+        except (OSError, RuntimeError, ValueError):
+            self._uncertain(assignment, intent, candidate, session)
+
+    def _reconcile(self):
+        import json
+        from datetime import UTC, datetime
+        from ..adapters.protocol_v3 import parse_turn_outcome
+
+        for assignment in self.ledger.active_assignments():
+            identifier = assignment["assignment_id"]
+            pending = self.ledger.pending_operation(identifier)
+            if pending and pending["operation"] in {"thread_start", "turn_start"}:
+                self._recover_receipt(assignment, pending)
+                continue
+            sessions = self.ledger.assignment_sessions(identifier, limit=1)
+            if not sessions:
+                continue
+            session = sessions[0]
+            turn_id = session["turn_id"]
+            turn = self.ledger.turn_record(turn_id) if turn_id else None
+            if session["state"] != "running" or turn is None:
+                continue
+            candidate = self.ledger.command_candidate(self.ledger.command_issue(turn["command_id"]))
+            try:
+                self._authority(candidate, assignment)
+            except DecisionRejected:
+                authorized = False
+            else:
+                authorized = session["workflow_digest"] == self.current_config().workflow_bundle_sha256
+            started = datetime.fromisoformat(turn["created_at"].replace("Z", "+00:00"))
+            over_time = (datetime.now(UTC) - started).total_seconds() >= self.current_config().runtime_limit_seconds
+            if not pending and (not authorized or over_time):
+                self._policy_interrupt(assignment, session, candidate, turn_id)
+                pending = self.ledger.pending_operation(identifier)
+            try:
+                reply = self._worker_request(assignment, "turn_inspect", {
+                    "thread_id": session["thread_id"], "turn_id": turn_id,
+                })
+                if self._worker_identity(reply, "turn_id") != turn_id:
+                    continue
+                state = reply.get("state")
+                if state not in {"completed", "interrupted", "failed"}:
+                    continue
+                outcome = None
+                if authorized and state == "completed":
+                    try:
+                        outcome = parse_turn_outcome(json.dumps(reply.get("outcome")))
+                    except ValueError:
+                        state = "failed"
+                    else:
+                        state = {"result": "completed", "waiting": "waiting", "blocked": "blocked"}[outcome["kind"]]
+                if not authorized or pending and pending["operation"] == "policy_interrupt":
+                    state = "blocked"
+                    outcome = None
+            except (OSError, RuntimeError, ValueError):
+                continue
+            with self.ledger.transaction():
+                serialized = json.dumps(outcome, ensure_ascii=False) if outcome is not None else None
+                correlation = self.ledger.finish_turn(turn_id, state=state, outcome=serialized)
+                if pending:
+                    current = self.ledger.assignment_record(identifier)
+                    self.ledger.reconcile_intent(identifier, expected_intent=current["effect_intent"],
+                                                 observed_state="running", clear_intent=True)
+                    if pending["operation"] == "turn_interrupt":
+                        interrupt = self.ledger.command_candidate(pending["issue_number"])
+                        self.ledger.emit_reply(interrupt.issue_number, interrupt.command,
+                                               "accepted" if state == "interrupted" else "unavailable")
+                self.ledger.transition(identifier, state, result=serialized)
+                if authorized:
+                    summary = None if outcome is None else (
+                        outcome.get("summary") or outcome.get("question") or outcome.get("explanation")
+                    )
+                    self._emit(assignment, state, candidate=candidate, session=session, turn_id=turn_id,
+                               correlation_id=correlation, summary=summary)
+
+    def _policy_interrupt(self, assignment, session, candidate, turn_id):
+        identifier = assignment["assignment_id"]
+        intent = self.ledger.reserve_operation(candidate, identifier, session["session_id"], "policy_interrupt")
+        try:
+            self._worker_request(assignment, "turn_interrupt", {
+                "thread_id": session["thread_id"], "turn_id": turn_id,
+            })
+        except (OSError, RuntimeError, ValueError):
+            self._uncertain(assignment, intent, candidate, session)
+
+    def _recover_receipt(self, assignment, pending):
+        identifier = assignment["assignment_id"]
+        session_id = self._session_identifier(identifier)
+        candidate = self.ledger.command_candidate(pending["issue_number"])
+        intent = assignment["effect_intent"]
+        try:
+            if pending["operation"] == "thread_start":
+                receipt = self._worker_request(assignment, "thread_reconcile", {})
+                if (receipt.get("assignment_id") != identifier
+                        or receipt.get("workspace_id") != assignment["workspace_id"]):
+                    raise DecisionRejected("worker_binding_unverified")
+                thread_id = self._worker_identity(receipt, "thread_id")
+                self.ledger.bind_session(
+                    assignment_id=identifier, session_id=session_id, role=assignment["owner_role"],
+                    thread_id=thread_id, workflow_digest=self.bound_profile.workflow_bundle_sha256,
+                    expected_intent=intent,
+                )
+                return
+            session = self.ledger.session_record(session_id)
+            if session is None or not session["turn_id"]:
+                raise DecisionRejected("worker_binding_unverified")
+            dispatch_id = session["turn_id"]
+            receipt = self._worker_request(assignment, "turn_reconcile", {
+                "thread_id": session["thread_id"], "dispatch_id": dispatch_id,
+            })
+            turn_id = self._worker_identity(receipt, "turn_id")
+        except (OSError, RuntimeError, ValueError):
+            if assignment["state"] != "uncertain":
+                self._uncertain(assignment, intent, candidate)
+            return
+        with self.ledger.transaction():
+            self.ledger.bind_turn(assignment_id=identifier, session_id=session_id,
+                                  dispatch_id=dispatch_id, worker_turn_id=turn_id)
+            self.ledger.emit_reply(candidate.issue_number, candidate.command, "accepted")
+            self._emit(assignment, "progress", candidate=candidate, session=session, turn_id=turn_id,
+                       summary="Recovered exact worker receipt")
+
+    def _deliver(self):
+        from ..adapters.protocol_v3 import parse_report
+
+        config = self.current_config()
+        for event in self.ledger.pending_events():
+            if self.stop_event.is_set() or not self._ready():
+                return
+            report = parse_report(event["body"])
+            candidate = self.ledger.command_candidate(event["issue_number"])
+            if (candidate is None or candidate.author_id not in config.operator_user_ids
+                    or candidate.app_id not in config.operator_app_ids):
+                continue
+            identifiers = set()
+            if "assignment_id" in report:
+                identifiers.add(report["assignment_id"])
+            if "assignment" in report:
+                identifiers.add(report["assignment"]["assignment_id"])
+            if report.get("status") == "accepted" and candidate.command.kind in {
+                    "assign", "followup", "respond", "interrupt"}:
+                identifiers.add(candidate.command.assignment_id or candidate.command.command_id)
+            identifiers.update(item["assignment_id"] for item in report.get("items", ()))
+            try:
+                for identifier in identifiers:
+                    self._authority(candidate, self.ledger.assignment_record(identifier))
+            except DecisionRejected:
+                continue
+            if self.queue.deliver(event["issue_number"], event["body"]):
+                with self.ledger.transaction():
+                    self.ledger.mark_delivered(event["event_id"])

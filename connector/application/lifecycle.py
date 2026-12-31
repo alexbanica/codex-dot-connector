@@ -30,26 +30,26 @@ class ProbeLifecycle:
         self._windows = {}
         self._probe_first = False
 
-    def poll_and_report(self) -> None:
+    def poll_and_report(self, *, allow_execution: bool = True) -> None:
         self.queue.verify_reporter()
         ready = self.worker.ready()
         if self.sessions:
-            self._poll_both(ready)
+            self._poll_both(ready, allow_execution=allow_execution)
             return
         self.queue.heartbeat(ready, bool(self.ledger.jobs_needing_reconciliation()))
-        self.reconcile(ready=ready)
+        self.reconcile(ready=ready and allow_execution)
         if not self.stop_event.is_set():
-            self.poll(ready=self.worker.ready())
+            self.poll(ready=allow_execution and self.worker.ready())
         if not self.stop_event.is_set():
             self.deliver_outbox()
 
-    def _poll_both(self, ready: bool) -> None:
+    def _poll_both(self, ready: bool, *, allow_execution: bool = True) -> None:
         sessions = self.sessions
         probes = self.ledger.jobs_needing_reconciliation()
-        self.queue.heartbeat(ready, bool(probes) or sessions.busy())
-        if ready and not probes:
+        self.queue.heartbeat(ready, bool(probes) or sessions.busy() or not allow_execution)
+        if allow_execution and ready and not probes:
             sessions.resume_pending()
-        if ready and not sessions.busy() and not any(job.dispatch_intent for job in probes):
+        if allow_execution and ready and not sessions.busy() and not any(job.dispatch_intent for job in probes):
             self.reconcile(ready=ready)
         if self.stop_event.is_set():
             return
@@ -57,10 +57,10 @@ class ProbeLifecycle:
         # Rotate first use of the idle slot. Both queues are also serviced
         # while occupied, including sticky V2 busy decisions and read-only work.
         def poll_probes():
-            self.poll(ready=not sessions.busy() and self.worker.ready())
+            self.poll(ready=allow_execution and not sessions.busy() and self.worker.ready())
 
         def poll_sessions():
-            sessions.poll(busy=bool(self.ledger.jobs_needing_reconciliation()), ready=ready)
+            sessions.poll(busy=not allow_execution or bool(self.ledger.jobs_needing_reconciliation()), ready=ready)
 
         polls = (poll_probes, poll_sessions) if self._probe_first else (poll_sessions, poll_probes)
         if not probes and not sessions.busy():

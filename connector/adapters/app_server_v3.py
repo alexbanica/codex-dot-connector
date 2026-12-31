@@ -1,8 +1,34 @@
 """V3 role and turn policy validation."""
 from dataclasses import dataclass
-import hashlib,tomllib
+import hashlib,tomllib,os
 from pathlib import Path
-from .app_server import AppServerError
+from .app_server import AppServer, AppServerError
+
+V3_OUTCOME_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "kind": {"type": "string"},
+        "status": {"type": "string"},
+        "summary": {"type": "string"},
+        "evidence": {
+            "type": "array", "maxItems": 100,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                },
+                "required": ["path"], "additionalProperties": False,
+            },
+        },
+        "question": {"type": "string"},
+        "reason_code": {"type": "string"},
+        "explanation": {"type": "string"},
+    },
+    "required": ["kind"], "additionalProperties": False,
+}
+
 
 V3_DYNAMIC_TOOLS = (
     {
@@ -36,6 +62,112 @@ V3_DYNAMIC_TOOLS = (
         },
     },
 )
+
+
+class V3AppServer(AppServer):
+    """App server transport that answers only registered V3 dynamic tool calls."""
+
+    def __init__(self, workspace: Path, executable: str = "codex",
+                 proxy_socket_path: Path | None = None) -> None:
+        super().__init__(workspace, executable)
+        self.proxy_socket_path = Path(proxy_socket_path) if proxy_socket_path else None
+        self._v3_dispatchers = {}
+
+    def _ensure_started(self, timeout: float) -> None:
+        if self.proxy_socket_path is None:
+            return super()._ensure_started(timeout)
+        import sys
+        import threading
+        if self.process is not None and self.process.poll() is None and self._initialized and not self._fatal:
+            return
+        self.shutdown()
+        import subprocess
+        trusted_root = Path(__file__).resolve().parents[2]
+        proxy_env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PYTHONPATH": str(trusted_root),
+        }
+        self.process = subprocess.Popen(
+            [sys.executable, "-m", "connector.adapters.inference_v3", "proxy",
+             str(self.proxy_socket_path)],
+            cwd=trusted_root,
+            env=proxy_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        self._fatal = False
+        self._pending.clear()
+        self._sent_turn = False
+        threading.Thread(target=self._read_stdout, args=(self.process,), daemon=True).start()
+        try:
+            self.request("initialize", {
+                "clientInfo": {"name": "codex-dot-connector-v3", "title": "Project worker",
+                               "version": "1.0.2"},
+                "capabilities": {"experimentalApi": True},
+            }, timeout)
+            self.notify("initialized", {})
+            self._check_controls(timeout)
+            self._initialized = True
+        except AppServerError:
+            self.shutdown()
+            raise
+
+    def register_v3_dispatcher(self, thread_id: str, dispatcher) -> None:
+        import re
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", thread_id):
+            raise AppServerError("invalid V3 thread binding")
+        self._v3_dispatchers[thread_id] = dispatcher
+
+    def _read_stdout(self, process) -> None:
+        import json
+        try:
+            while self.process is process:
+                line = process.stdout.readline(1024 * 1024 + 1)
+                if not line or len(line) > 1024 * 1024 or not line.endswith(b"\n"):
+                    return
+                message = json.loads(line.decode("utf-8"))
+                if not isinstance(message, dict):
+                    return
+                request_id = message.get("id")
+                method = message.get("method")
+                if isinstance(method, str):
+                    if type(request_id) in (str, int):
+                        if method == "item/tool/call":
+                            params = message.get("params")
+                            thread_id = params.get("threadId") if isinstance(params, dict) else None
+                            dispatcher = self._v3_dispatchers.get(thread_id)
+                            try:
+                                if dispatcher is None:
+                                    raise AppServerError("unknown V3 dynamic tool binding")
+                                result = dispatcher.handle(params)
+                                self._write({"id": request_id, "result": result})
+                            except (AppServerError, OSError, ValueError, TypeError):
+                                self._write({"id": request_id, "error": {
+                                    "code": -32000, "message": "V3 tool request rejected",
+                                }})
+                        else:
+                            self._record_tool_attempt()
+                            self._deny_server_request(request_id)
+                    elif "id" in message:
+                        self._record_tool_attempt()
+                        return
+                    else:
+                        self._track_notification(message)
+                elif type(request_id) is int:
+                    with self._state_lock:
+                        pending = self._pending.get(request_id)
+                        if pending is not None:
+                            event, result = pending
+                            result["message"] = message
+                            event.set()
+        except (OSError, ValueError, RecursionError, AppServerError):
+            return
+        finally:
+            self._fail_pending(process)
+
 @dataclass(frozen=True,slots=True)
 class RolePolicy:
     role:str; model:str; reasoning_effort:str; developer_instructions:str; definition_digest:str; sandbox_ceiling:str="read-only"
@@ -127,10 +259,15 @@ class V3RoleSession:
         )
         tools = effective.get("tools") if isinstance(effective, dict) else None
         user_input = tools.get("experimental_request_user_input") if isinstance(tools, dict) else None
+        # The pinned app server omits this field from the typed Config response.
+        # The authenticated bridge supplies the fixed override on its command line.
+        bridge_enforced = (isinstance(self.server, V3AppServer)
+                           and self.server.proxy_socket_path is not None
+                           and user_input is None)
         if (not isinstance(features, dict) or any(features.get(name) is not False for name in required_false)
                 or effective.get("mcp_servers") != {} or effective.get("web_search") != "disabled"
                 or effective.get("plugins") != {} or effective.get("apps") is not None
-                or not isinstance(user_input, dict) or user_input.get("enabled") is not False):
+                or not (bridge_enforced or isinstance(user_input, dict) and user_input.get("enabled") is False)):
             raise AppServerError("V3 runtime tool policy is not verified")
 
     def resume(self, thread_id: str, turn_id: str, role_digest: str, timeout: float,
@@ -142,7 +279,7 @@ class V3RoleSession:
                 or not isinstance(turn_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", turn_id)
                 or not isinstance(role_digest, str) or role_digest != self.policy.definition_digest):
             raise AppServerError("invalid V3 resume binding")
-        if output_schema is not None:
+        if output_schema is not None and output_schema != V3_OUTCOME_SCHEMA:
             _validate_schema_definition(output_schema)
         response = self.server.request("thread/read", {
             "threadId": thread_id, "includeTurns": True,
@@ -154,6 +291,12 @@ class V3RoleSession:
         durable_turn = next((turn for turn in turns if isinstance(turn, dict) and turn.get("id") == turn_id), None)
         if durable_turn is None:
             raise AppServerError("durable V3 thread or turn binding is unavailable")
+        for item in durable_turn.get("items", []):
+            if (isinstance(item, dict) and item.get("type") == "dynamicToolCall"
+                    and item.get("tool") in {"list_files", "read_file", "search_text"}
+                    and item.get("status") == "completed" and item.get("success") is True
+                    and isinstance(item.get("id"), str)):
+                self._successful_tool_calls.add((item["id"], item["tool"]))
         result = self.server.request("thread/resume", {
             "threadId": thread_id, "cwd": str(self.workspace), "model": self.policy.model,
             "environments": [],
@@ -173,6 +316,7 @@ class V3RoleSession:
                 )},
             },
         }, timeout)
+        self.server._require_read_only(result)
         resumed = result.get("thread") if isinstance(result, dict) else None
         resumed_id = resumed.get("id") if isinstance(resumed, dict) else None
         if resumed_id != thread_id:
@@ -182,16 +326,22 @@ class V3RoleSession:
         self.output_schema = output_schema
         return thread_id
 
-    def start_turn(self, instruction: str, output_schema: dict, timeout: float) -> str:
+    def start_turn(self, instruction: str, output_schema: dict, timeout: float,
+                   *, dispatch_id: str | None = None) -> str:
         import json, re
         if self.thread_id is None or not isinstance(instruction, str) or not instruction.strip() or len(instruction.encode()) > 16384:
             raise AppServerError("invalid V3 turn request")
-        if not isinstance(output_schema, dict) or len(json.dumps(output_schema).encode()) > 16384:
-            raise AppServerError("invalid V3 output schema")
-        _validate_schema_definition(output_schema)
+        if output_schema is not None and output_schema != V3_OUTCOME_SCHEMA:
+            raise AppServerError("V3 output schema is controller-owned")
+        output_schema = V3_OUTCOME_SCHEMA
         self._verify_runtime_controls(timeout)
+        if dispatch_id is not None and not re.fullmatch(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                dispatch_id):
+            raise AppServerError("invalid V3 dispatch identity")
         result = self.server.request("turn/start", {
             "approvalPolicy": "never", "cwd": str(self.workspace),
+            **({"clientUserMessageId": dispatch_id} if dispatch_id is not None else {}),
             "input": [{"type": "text", "text": instruction}],
             "outputSchema": output_schema,
             "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
@@ -205,6 +355,31 @@ class V3RoleSession:
         self.turn_id = turn_id
         self.output_schema = output_schema
         return turn_id
+
+    def inspect_turn(self, timeout: float) -> str:
+        if self.thread_id is None or self.turn_id is None:
+            raise AppServerError("V3 turn is not bound")
+        response = self.server.request("thread/read", {
+            "threadId": self.thread_id, "includeTurns": True,
+        }, timeout)
+        thread = response.get("thread")
+        turns = thread.get("turns") if isinstance(thread, dict) and thread.get("id") == self.thread_id else None
+        if not isinstance(turns, list):
+            raise AppServerError("V3 turn evidence is unavailable")
+        turn = next((entry for entry in turns
+                     if isinstance(entry, dict) and entry.get("id") == self.turn_id), None)
+        if turn is None:
+            return "uncertain"
+        state = turn.get("status")
+        if state == "completed":
+            return "completed"
+        if state in {"inProgress", "running"}:
+            return "running"
+        if state in {"interrupted", "canceled", "cancelled"}:
+            return "interrupted"
+        if state in {"failed", "error"}:
+            return "failed"
+        return "uncertain"
 
     def interrupt(self, turn_id: str, timeout: float) -> bool:
         import re
@@ -258,7 +433,11 @@ class V3RoleSession:
             if not isinstance(value, dict): raise AppServerError("V3 result must be an object")
             if self.output_schema is None or not _matches_schema(value, self.output_schema):
                 raise AppServerError("V3 result does not match the requested schema")
-            return value
+            from .protocol_v3 import parse_turn_outcome
+            try:
+                return parse_turn_outcome(json.dumps(value))
+            except ValueError as error:
+                raise AppServerError("V3 result violates the fixed outcome contract") from error
         raise AppServerError("V3 turn is not complete")
 
 
@@ -266,13 +445,16 @@ class V3RoleSession:
 class V3DynamicToolDispatcher:
     """Run only the three static typed reader tools for the active turn."""
 
-    def __init__(self, session: V3RoleSession, reader):
+    def __init__(self, session: V3RoleSession, reader, *, authorize=None):
         self.session = session
         self.reader = reader
+        self.authorize = authorize
 
     def handle(self, params: dict) -> dict:
         import re
         import json
+        if self.authorize is not None and not self.authorize():
+            raise AppServerError("V3 tool authority is unavailable")
         if (not isinstance(params, dict)
                 or set(params) - {"supportedResultFormat", "threadId", "turnId", "callId", "namespace", "tool", "arguments"}
                 or not {"threadId", "turnId", "callId", "namespace", "tool", "arguments"} <= set(params)):
@@ -304,34 +486,67 @@ class V3DynamicToolDispatcher:
 
 def _validate_schema_definition(schema: dict) -> None:
     import json
-    if len(json.dumps(schema).encode()) > 16384 or set(schema) - {"type", "properties", "required", "additionalProperties"} or schema.get("type") != "object":
+    if len(json.dumps(schema).encode()) > 16384:
         raise AppServerError("unsupported V3 output schema")
-    properties = schema.get("properties")
-    required = schema.get("required", [])
-    if (not isinstance(properties, dict) or not isinstance(required, list)
-            or not all(isinstance(k, str) and k in properties for k in required)
-            or schema.get("additionalProperties") is not False):
-        raise AppServerError("invalid V3 output schema")
-    supported = {"string", "integer", "number", "boolean"}
-    for rule in properties.values():
-        if not isinstance(rule, dict) or set(rule) != {"type"} or rule.get("type") not in supported:
-            raise AppServerError("unsupported V3 output schema")
 
-def _matches_schema(value: dict, schema: dict) -> bool:
-    properties = schema["properties"]
-    if not all(name in value for name in schema.get("required", [])):
+    def visit(value, depth=0):
+        if depth > 12 or not isinstance(value, dict):
+            return False
+        allowed = {"type", "properties", "required", "additionalProperties", "items",
+                   "enum", "minimum", "maximum", "minLength", "maxLength", "pattern"}
+        if value.keys() - (allowed | {"maxItems"}):
+            return False
+        kind = value.get("type")
+        if kind == "object":
+            properties = value.get("properties")
+            required = value.get("required", [])
+            return (isinstance(properties, dict) and len(properties) <= 64
+                    and isinstance(required, list) and all(key in properties for key in required)
+                    and value.get("additionalProperties") is False
+                    and all(isinstance(key, str) and visit(rule, depth + 1)
+                            for key, rule in properties.items()))
+        if kind == "array":
+            return (isinstance(value.get("items"), dict) and visit(value["items"], depth + 1)
+                    and type(value.get("maxItems", 128)) is int
+                    and 0 <= value.get("maxItems", 128) <= 128)
+        if kind in {"string", "integer", "number", "boolean"}:
+            return True
         return False
-    if schema.get("additionalProperties") is False and not set(value) <= set(properties):
-        return False
-    expected = {"string": str, "integer": int, "number": (int, float), "boolean": bool}
-    for name, item in value.items():
-        if name not in properties: return False
-        kind = properties[name]["type"]
-        if kind == "integer" and type(item) is not int: return False
-        if kind == "number" and type(item) not in (int, float): return False
-        if kind == "boolean" and type(item) is not bool: return False
-        if kind == "string" and not isinstance(item, str): return False
-    return True
+
+    # maxItems is explicitly handled for arrays.
+    if not visit(schema):
+        raise AppServerError("unsupported V3 output schema")
+
+
+def _matches_schema(value, schema: dict) -> bool:
+    kind = schema.get("type")
+    if kind == "object":
+        properties = schema["properties"]
+        if not isinstance(value, dict) or not all(name in value for name in schema.get("required", [])):
+            return False
+        if schema.get("additionalProperties") is False and not set(value) <= set(properties):
+            return False
+        return all(name in properties and _matches_schema(item, properties[name])
+                   for name, item in value.items())
+    if kind == "array":
+        return isinstance(value, list) and len(value) <= schema.get("maxItems", 128) and all(
+            _matches_schema(item, schema["items"]) for item in value
+        )
+    if kind == "string":
+        if not isinstance(value, str):
+            return False
+        if len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", 65536):
+            return False
+        import re
+        return "pattern" not in schema or re.fullmatch(schema["pattern"], value) is not None
+    if kind == "integer":
+        return type(value) is int and value >= schema.get("minimum", value) and value <= schema.get("maximum", value)
+    if kind == "number":
+        return type(value) in (int, float) and value >= schema.get("minimum", value) and value <= schema.get("maximum", value)
+    if kind == "boolean":
+        return type(value) is bool
+    return False
+
 
 class V3Dispatcher:
     """Assignment-bound V3 message dispatcher, separate from the legacy worker."""

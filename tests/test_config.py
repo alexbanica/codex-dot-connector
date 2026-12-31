@@ -74,3 +74,47 @@ class ConfigTests(unittest.TestCase):
                     path.write_bytes(invalid)
                     with self.assertRaisesRegex(ValueError, "invalid_secret"):
                         read_github_token(path)
+
+
+class V3ProfileConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.example = Path(__file__).resolve().parents[1] / "config.v3.example.toml"
+
+    def load_text(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            path.write_text(text)
+            return load_controller_config(path)
+
+    def test_disabled_profile_keeps_pinned_worker_and_role_contract(self):
+        config = load_controller_config(self.example)
+        self.assertFalse(config.v3.enabled)
+        self.assertEqual(config.v3.worker_socket_path, Path("/run/codex-dot/worker-v3.sock"))
+        self.assertEqual(config.v3.workflow_revision, "c" * 40)
+        self.assertEqual(config.v3.role_profile_map["explorer"].definition_sha256, "d" * 64)
+
+    def test_enabled_requires_complete_pinned_profile_and_grant_roles(self):
+        text = self.example.read_text().replace("[v3]\nenabled = false", "[v3]\nenabled = true")
+        config = self.load_text(text)
+        self.assertTrue(config.v3.enabled)
+        self.assertEqual(config.v3.grant_map[next(iter(config.v3.grant_map))].permitted_roles,
+                         frozenset({"explorer", "code-reviewer"}))
+        invalid_profiles = (
+            text.replace('worker_socket_path = "/run/codex-dot/worker-v3.sock"\n', ""),
+            text.replace('workflow_revision = "' + "c" * 40 + '"\n', ""),
+            text.replace('role = "explorer"\ndefinition_sha256 = "' + "d" * 64 + '"', ""),
+            text.replace('definition_sha256 = "' + "e" * 64 + '"',
+                         'definition_sha256 = "not-a-digest"'),
+        )
+        for invalid in invalid_profiles:
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "invalid_config"):
+                    self.load_text(invalid)
+
+    def test_enabled_repo_credentials_must_be_in_the_compose_mount(self):
+        text = self.example.read_text().replace("[v3]\nenabled = false", "[v3]\nenabled = true")
+        with self.assertRaisesRegex(ValueError, "invalid_config"):
+            self.load_text(text.replace(
+                "/run/secrets/v3-repositories/example_repository_read_header",
+                "/run/secrets/other/example_repository_read_header",
+            ))

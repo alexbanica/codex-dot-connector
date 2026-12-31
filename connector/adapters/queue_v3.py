@@ -16,7 +16,7 @@ class V3Queue:
     def candidates(self, seen=lambda _number: False) -> Iterator[Candidate]:
         if not self.config.v3.enabled:
             return
-        self._require_private()
+        self.verify_private()
         for issue in self.client.open_issues(TITLE_PREFIX):
             number = issue.get("number")
             if type(number) is not int or number <= 0 or number == self.config.heartbeat_issue or seen(number):
@@ -66,12 +66,12 @@ class V3Queue:
             protocol_v3.parse_report(body)
         except protocol_v3.ProtocolError:
             return False
-        self._require_private()
+        self.verify_private()
         try:
             for comment in self.client.comments(number):
                 if _matches(comment, body, self.config):
                     return True
-            self._require_private()
+            self.verify_private()
             if self.client.authenticated_user_id() != self.config.reporter_user_id:
                 raise GitHubError("GitHub credential does not belong to configured reporter")
             return _matches(self.client.create_comment(number, body), body, self.config)
@@ -82,10 +82,15 @@ class V3Queue:
                 return False
             raise
 
-    def _require_private(self):
+    def verify_private(self):
         identifier, private = self.client.repository_visibility()
         if identifier != self.config.repository_id or private is not True:
             raise GitHubError("GitHub repository identity or privacy could not be verified")
+
+    def verify_reporter(self):
+        self.verify_private()
+        if self.client.authenticated_user_id() != self.config.reporter_user_id:
+            raise GitHubError("GitHub credential does not belong to configured reporter")
 
 
 def _matches(comment, body, config):
