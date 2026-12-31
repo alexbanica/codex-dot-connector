@@ -9,7 +9,7 @@ from typing import Any
 
 from ..config import ControllerConfig
 from . import protocol
-from .github import GitHubClient, GitHubError
+from .github import CommentHistoryUnavailable, GitHubClient, GitHubError
 from ..domain.lifecycle import IssueCandidate, StatusEvent
 
 
@@ -93,6 +93,8 @@ class GitHubQueue:
             self._require_private()
             created = self.client.create_comment(issue_number, body)
             return _owned_envelope(created, self.config) == expected
+        except CommentHistoryUnavailable:
+            return False
         except GitHubError as error:
             if error.status in {404, 410, 422}:
                 return False

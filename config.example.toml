@@ -5,6 +5,8 @@ repository_id = 420001
 heartbeat_issue = 1
 reporter_user_id = 420002
 allowed_user_ids = [420003]
+# Set true to enable persistent-session commands. Requires the App allowlist below.
+v2_enabled = false
 # Required if reporter_user_id is listed in allowed_user_ids.
 # allowed_app_ids = [420004]
 poll_seconds = 15

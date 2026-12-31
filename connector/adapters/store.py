@@ -148,8 +148,18 @@ class Store:
         self.connection.execute("UPDATE outbox SET delivered_at=? WHERE event_id=?",
                                 (_timestamp(), event_id))
 
-    def bind_configuration(self, config) -> None:
-        value = json.dumps({
+    def bind_configuration(self, config):
+        # Once V2 has durable state, disabling it would strand commands or risk.
+        tables = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_work'").fetchone()
+        if tables and not getattr(config, "v2_enabled", False):
+            active = self.connection.execute(
+                "SELECT 1 FROM v2_work WHERE phase NOT IN ('done') LIMIT 1").fetchone()
+            pending = self.connection.execute(
+                "SELECT 1 FROM v2_outbox WHERE delivered_at IS NULL LIMIT 1").fetchone()
+            if active or pending:
+                raise StoreError("V2 cannot be disabled while work or events remain unresolved")
+        identity = {
             "owner": config.owner,
             "repository": config.repository,
             "repository_id": config.repository_id,
@@ -157,13 +167,35 @@ class Store:
             "heartbeat_issue": config.heartbeat_issue,
             "allowed_user_ids": sorted(config.allowed_user_ids),
             "allowed_app_ids": sorted(config.allowed_app_ids or []),
-        }, sort_keys=True, separators=(",", ":"))
+        }
+        value = json.dumps(identity, sort_keys=True, separators=(",", ":"))
         row = self.connection.execute("SELECT value FROM meta WHERE key='configuration'").fetchone()
-        if row is None:
-            with self.transaction():
+        enabled = getattr(config, "v2_enabled", False)
+        with self.transaction():
+            if row is None:
                 self.connection.execute("INSERT INTO meta(key,value) VALUES('configuration',?)", (value,))
-        elif row[0] != value:
-            raise StoreError("connector identity configuration differs from initialized ledger")
+            elif row[0] != value:
+                # A legacy separate reporter can have author-only V1 admission.
+                # Preserve that exact binding while adding mandatory V2 App IDs.
+                legacy = json.dumps(identity | {"allowed_app_ids": []}, sort_keys=True, separators=(",", ":"))
+                if not enabled or config.shares_reporter_identity or row[0] != legacy:
+                    raise StoreError("connector identity configuration differs from initialized ledger")
+            if enabled:
+                from .session_store import SessionStore
+                sessions = SessionStore(self, config.repository_id)
+                binding = self.connection.execute("SELECT value FROM meta WHERE key='v2_configuration'").fetchone()
+                if not tables and binding is None:
+                    self.connection.execute("INSERT INTO meta VALUES('v2_configuration',?)", (value,))
+                elif binding is None or binding[0] != value:
+                    raise StoreError("session identity configuration differs from initialized ledger")
+                return sessions
+
+    def probe_configuration(self, config):
+        """Use exactly the original V1 author/App policy after session opt-in."""
+        from dataclasses import replace
+        row = self.connection.execute("SELECT value FROM meta WHERE key='configuration'").fetchone()
+        apps = frozenset(json.loads(row[0])["allowed_app_ids"]) or None
+        return replace(config, v2_enabled=False, allowed_app_ids=apps)
 
     def jobs_needing_reconciliation(self) -> list[JobClaim]:
         return [claimed_job(row) for row in self.connection.execute(

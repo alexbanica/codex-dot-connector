@@ -16,6 +16,10 @@ class GitHubError(RuntimeError):
         self.status = status
 
 
+class CommentHistoryUnavailable(GitHubError):
+    """This issue's history could not be inspected within the page budget."""
+
+
 class GitHubClient:
     def __init__(self, owner: str, repository: str, token: str, timeout: float = 20):
         if not token:
@@ -25,6 +29,7 @@ class GitHubClient:
         self.token = token
         self.timeout = timeout
         self.retry_at = 0.0
+        self._issue_pages: dict[str, int] = {}
         self.stop_event = None
         self.base = f"https://api.github.com/repos/{owner}/{repository}"
 
@@ -106,7 +111,8 @@ class GitHubClient:
 
     def open_issues(self, prefix: str) -> list[dict[str, Any]]:
         issues: list[dict[str, Any]] = []
-        for page in range(1, 21):
+        start = self._issue_pages.get(prefix, 1)
+        for page in range(start, start + 20):
             query = urllib.parse.urlencode({"state": "open", "per_page": 100, "page": page})
             result = self._request("GET", f"/issues?{query}")
             if not isinstance(result, list):
@@ -117,8 +123,37 @@ class GitHubClient:
                 and issue["title"].startswith(prefix)
             )
             if len(result) < 100:
+                self._issue_pages[prefix] = 1
                 return issues
-        raise GitHubError("GitHub issue pagination exceeded 20 pages")
+        # Continue from the next bounded window on the following poll.
+        self._issue_pages[prefix] = page + 1
+        return issues
+
+    def issue_original_content(self, issue_number: int, node_id: str) -> dict[str, Any]:
+        """Return GraphQL original-content evidence joined to a REST node ID."""
+        query = """query($owner:String!, $name:String!, $number:Int!) {
+          repository(owner:$owner, name:$name) { issue(number:$number) {
+            id title body lastEditedAt
+            timelineItems(first:1, itemTypes:[RENAMED_TITLE_EVENT,REOPENED_EVENT]) { totalCount }
+          } }
+        }"""
+        result = self._request("POST", "https://api.github.com/graphql", {
+            "query": query,
+            "variables": {"owner": self.owner, "name": self.repository, "number": issue_number},
+        })
+        if not isinstance(result, dict) or result.get("errors"):
+            raise GitHubError("GitHub returned unverifiable issue edit metadata")
+        try:
+            issue = result["data"]["repository"]["issue"]
+        except (KeyError, TypeError):
+            raise GitHubError("GitHub returned unverifiable issue edit metadata") from None
+        if (not isinstance(issue, dict) or issue.get("id") != node_id
+                or not isinstance(issue.get("title"), str)
+                or not isinstance(issue.get("body"), str)
+                or "lastEditedAt" not in issue or not isinstance(issue.get("timelineItems"), dict)
+                or type(issue["timelineItems"].get("totalCount")) is not int):
+            raise GitHubError("GitHub returned unverifiable issue edit metadata")
+        return issue
 
     def comments(self, issue_number: int) -> list[dict[str, Any]]:
         comments: list[dict[str, Any]] = []
@@ -126,11 +161,11 @@ class GitHubClient:
             query = urllib.parse.urlencode({"per_page": 100, "page": page})
             result = self._request("GET", f"/issues/{issue_number}/comments?{query}")
             if not isinstance(result, list):
-                raise GitHubError("GitHub returned an invalid comment page")
+                raise CommentHistoryUnavailable("GitHub returned an invalid comment page")
             comments.extend(comment for comment in result if isinstance(comment, dict))
             if len(result) < 100:
                 return comments
-        raise GitHubError("GitHub comment pagination exceeded 20 pages")
+        raise CommentHistoryUnavailable("GitHub comment pagination exceeded 20 pages")
 
     def create_comment(self, issue_number: int, body: str) -> dict[str, Any]:
         result = self._request("POST", f"/issues/{issue_number}/comments", {"body": body})

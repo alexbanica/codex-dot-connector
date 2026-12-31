@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import json
 import os
 import signal
@@ -12,7 +13,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .adapters.app_server import AppServer, AppServerError
+from .adapters.app_server import AppServer, AppServerError, StartRefused
+from .adapters.protocol import valid_execution_id
 
 
 MAX_MESSAGE_BYTES = 64 * 1024
@@ -36,6 +38,8 @@ class Worker:
             return {"ok": False, "error": "invalid_request"}
         try:
             result = self._dispatch(operation, payload)
+        except StartRefused:
+            return {"ok": False, "error": "start_refused"}
         except AppServerError:
             return {"ok": False, "error": "operation_failed"}
         except (OSError, ValueError, TypeError):
@@ -55,6 +59,28 @@ class Worker:
             turn_id_value = payload["turn_id"]
             turn_id = None if turn_id_value is None else _identifier(turn_id_value)
             return self.app_server.inspect(thread_id, turn_id, _APP_SERVER_TIMEOUT)
+        if operation == "v2_quiescent" and payload == {}:
+            return {"quiescent": self.app_server.v2_quiescent(_APP_SERVER_TIMEOUT)}
+        if operation == "v2_create" and payload == {}:
+            return {"thread_id": self.app_server.v2_create(_APP_SERVER_TIMEOUT)}
+        if isinstance(operation, str) and operation.startswith("v2_"):
+            for name in ("thread_id", "turn_id", "boundary"):
+                if name in payload and payload[name] is not None and not valid_execution_id(_identifier(payload[name])):
+                    raise ValueError("invalid session identifier")
+            thread = _identifier(payload.get("thread_id"))
+            if operation == "v2_resume" and set(payload) == {"thread_id"}:
+                return {"boundary": self.app_server.v2_resume(thread, _APP_SERVER_TIMEOUT)}
+            if operation == "v2_start" and set(payload) == {"thread_id", "boundary", "instruction"}:
+                return {"turn_id": self.app_server.v2_start(
+                    thread, payload["boundary"], payload["instruction"], _APP_SERVER_TIMEOUT,
+                )}
+            if operation == "v2_inspect" and set(payload) == {"thread_id", "boundary", "turn_id"}:
+                return asdict(self.app_server.v2_inspect(
+                    thread, payload["boundary"], payload["turn_id"], _APP_SERVER_TIMEOUT,
+                ))
+            if operation == "v2_interrupt" and set(payload) == {"thread_id", "turn_id"}:
+                self.app_server.v2_interrupt(thread, _identifier(payload["turn_id"]), _APP_SERVER_TIMEOUT)
+                return {}
         raise ValueError("unsupported worker operation")
 
 
