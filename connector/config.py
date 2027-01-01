@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .adapters.protocol_v3 import UUID_RE
 from .adapters.repositories_v3 import RepositoryRegistration
+from .domain.v3 import issue_creation_time
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,7 @@ class V3Config:
     broker_socket_path: Path | None = None
     worker_socket_path: Path | None = None
     workflow_revision: str | None = None
+    queue_cutover: str | None = None
     role_profiles: tuple[RoleProfileV3, ...] = ()
     max_assignments: int = 16
     max_live_sessions: int = 8
@@ -168,7 +170,7 @@ def _parse_v3(value):
     allowed = {
         "enabled", "operator_user_ids", "operator_app_ids", "repositories", "grants",
         "workflow_bundle_dir", "workflow_bundle_sha256", "broker_socket_path",
-        "worker_socket_path", "workflow_revision", "role_profiles",
+        "worker_socket_path", "workflow_revision", "role_profiles", "queue_cutover",
         "max_assignments", "max_live_sessions", "max_queue_size", "cpu_quota_millis",
         "memory_limit_mb", "process_limit", "runtime_limit_seconds", "disk_limit_mb",
         "output_limit_bytes", "pi_memory_limit_mb",
@@ -319,8 +321,12 @@ def _parse_v3(value):
         limits[name] = number
     if limits["max_live_sessions"] > limits["max_assignments"] or limits["max_assignments"] > limits["max_queue_size"]:
         raise ValueError("invalid_config")
+    queue_cutover = value.get("queue_cutover")
+    if queue_cutover is not None:
+        issue_creation_time(queue_cutover)
     return V3Config(
         enabled=enabled,
+        queue_cutover=queue_cutover,
         operator_user_ids=user_ids,
         operator_app_ids=app_ids,
         repositories=tuple(repositories),

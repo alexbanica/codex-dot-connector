@@ -45,6 +45,57 @@ class RepositoryBrokerTests(unittest.TestCase):
         self.assertFalse(workspace.path.joinpath(".connector-commit").exists())
         self.assertEqual(broker.prepare("assign1", "fixture", self.commit, "read", self.grant), workspace)
 
+    def test_snapshot_transfer_rejects_mismatched_content_before_installing(self):
+        import io
+
+        from connector.adapters.repositories_v3 import install_transferred_snapshot, write_snapshot_archive
+
+        broker = RepositoryBroker({"fixture": self.registration}, self.root / "broker",
+                                  lambda remote, provider: True)
+        snapshot = broker.prepare("assign1", "fixture", self.commit, "read", self.grant)
+        archive = io.BytesIO()
+        write_snapshot_archive(snapshot, archive)
+        args = {"assignment_id": "assign1", "repository_id": "fixture", "revision": self.commit}
+        worker_root = self.root / "worker"
+        with self.assertRaises(RepositoryError):
+            install_transferred_snapshot(io.BytesIO(archive.getvalue()), worker_root,
+                                         content_sha256="0" * 64, **args)
+        self.assertEqual(list(worker_root.iterdir()), [])
+        installed = install_transferred_snapshot(io.BytesIO(archive.getvalue()), worker_root,
+                                                 content_sha256=snapshot.content_sha256, **args)
+        self.assertEqual(installed.workspace_id, snapshot.workspace_id)
+        self.assertEqual(installed.content_sha256, snapshot.content_sha256)
+        self.assertEqual((installed.path / "file.txt").read_bytes(),
+                         (snapshot.path / "file.txt").read_bytes())
+
+    def test_content_fingerprint_detects_changes_and_refuses_runtime_configuration(self):
+        from connector.adapters.repositories_v3 import snapshot_content_digest
+
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        file = snapshot / "file.txt"
+        file.write_text("before")
+        file.chmod(0o440)
+        snapshot.chmod(0o550)
+        before = snapshot_content_digest(snapshot)
+        self.assertEqual(len(before), 64)
+        file.chmod(0o640)
+        file.write_text("after")
+        file.chmod(0o440)
+        self.assertNotEqual(snapshot_content_digest(snapshot), before)
+
+        snapshot.chmod(0o750)
+        runtime = snapshot / ".codex"
+        runtime.mkdir()
+        runtime.chmod(0o550)
+        snapshot.chmod(0o550)
+        try:
+            with self.assertRaises(RepositoryError):
+                snapshot_content_digest(snapshot)
+        finally:
+            snapshot.chmod(0o750)
+            runtime.chmod(0o750)
+
     def test_denies_unpinned_revision_and_ungranted_write(self):
         broker_root = self.root / "broker"
         broker = RepositoryBroker({"fixture": self.registration}, broker_root,

@@ -2,12 +2,14 @@
 
 import json
 import re
+import secrets
+import sqlite3
 from contextlib import nullcontext
 from uuid import uuid4
 
-from ..domain.v3 import Candidate
+from ..domain.v3 import Candidate, issue_creation_time
 from .protocol_v3 import parse_command, parse_event, parse_report, parse_turn_outcome, serialize_command, serialize_event
-from .store import StoreError, _timestamp
+from .store import ControllerLock, StoreError, _Transaction, _timestamp
 
 _DDL = {
     "v3_commands": "CREATE TABLE v3_commands (issue_number INTEGER PRIMARY KEY, repository_id INTEGER NOT NULL, command_id TEXT UNIQUE, payload TEXT, reason TEXT, author_id INTEGER, app_id INTEGER, grant_id TEXT, grant_revision TEXT, created_at TEXT NOT NULL)",
@@ -17,6 +19,27 @@ _DDL = {
     "v3_questions": "CREATE TABLE v3_questions (correlation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES v3_sessions(session_id), turn_id TEXT NOT NULL REFERENCES v3_turns(turn_id), question TEXT NOT NULL, state TEXT NOT NULL, response_command_id TEXT UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
     "v3_approvals": "CREATE TABLE v3_approvals (assignment_id TEXT NOT NULL REFERENCES v3_assignments(assignment_id), kind TEXT NOT NULL, grant_revision TEXT NOT NULL, artifact_digest TEXT NOT NULL, spec_digest TEXT, request_id TEXT NOT NULL, principal_id INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(assignment_id,kind,artifact_digest))",
     "v3_outbox": "CREATE TABLE v3_outbox (event_id TEXT PRIMARY KEY, issue_number INTEGER NOT NULL REFERENCES v3_commands(issue_number), sequence INTEGER NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, delivered_at TEXT, UNIQUE(issue_number,sequence))",
+}
+
+_OWNERSHIP_DDL = {
+    "v3_worker_bindings": (
+        "CREATE TABLE v3_worker_bindings (worker_id TEXT PRIMARY KEY, store_id TEXT NOT NULL UNIQUE, "
+        "incarnation_id TEXT NOT NULL)"
+    ),
+    "v3_ownership": (
+        "CREATE TABLE v3_ownership (assignment_id TEXT PRIMARY KEY REFERENCES v3_assignments(assignment_id), "
+        "worker_id TEXT NOT NULL REFERENCES v3_worker_bindings(worker_id), "
+        "generation INTEGER NOT NULL CHECK(generation > 0))"
+    ),
+    "v3_worker_operations": (
+        "CREATE TABLE v3_worker_operations (operation_id TEXT PRIMARY KEY, "
+        "assignment_id TEXT NOT NULL REFERENCES v3_ownership(assignment_id), "
+        "generation INTEGER NOT NULL, request_digest TEXT NOT NULL, response TEXT)"
+    ),
+    "v3_issue_origins": (
+        "CREATE TABLE v3_issue_origins (issue_number INTEGER PRIMARY KEY REFERENCES v3_commands(issue_number), "
+        "node_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)"
+    ),
 }
 
 
@@ -49,25 +72,136 @@ class V3Store:
         self._validate_legacy_store()
         marker = self.db.execute("SELECT value FROM meta WHERE key='v3' ").fetchone()
         present = dict(self.db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' AND name GLOB 'v3_*'"))
-        version = f"2/{self.repository_id}"
-        previous_version = f"1/{self.repository_id}"
-        beta1 = {name: ddl for name, ddl in _DDL.items() if name not in {"v3_turns", "v3_questions"}}
+        version = f"3/{self.repository_id}"
+        beta4 = f"2/{self.repository_id}"
+        beta1 = f"1/{self.repository_id}"
+        complete_schema = _DDL | _OWNERSHIP_DDL
+        known_schemas = {
+            version: complete_schema,
+            beta4: _DDL,
+            beta1: {name: ddl for name, ddl in _DDL.items() if name not in {"v3_turns", "v3_questions"}},
+        }
         if marker is not None or present:
-            if marker is None or (
-                (marker[0], present) != (version, _DDL)
-                and (marker[0], present) != (previous_version, beta1)
-            ):
+            if marker is None or known_schemas.get(marker[0]) != present:
                 raise StoreError("incompatible V3 ledger")
             if self.db.execute("PRAGMA foreign_key_check").fetchone():
                 raise StoreError("invalid V3 ledger reference")
-            if marker[0] == previous_version:
-                for name in ("v3_turns", "v3_questions"):
-                    self.db.execute(_DDL[name])
+            for name, ddl in complete_schema.items():
+                if name not in present:
+                    self.db.execute(ddl)
+            if marker[0] != version:
                 self.db.execute("UPDATE meta SET value=? WHERE key='v3'", (version,))
             return
-        for ddl in _DDL.values():
+        for ddl in complete_schema.values():
             self.db.execute(ddl)
         self.db.execute("INSERT INTO meta(key,value) VALUES('v3',?)", (version,))
+
+    def install_cutover(self, timestamp):
+        """Install the immutable inclusive admission cutoff for this queue."""
+        issue_creation_time(timestamp)
+        with self.store.transaction():
+            existing = self.cutover()
+            if existing is None:
+                self.db.execute("INSERT INTO meta(key,value) VALUES('v3_cutover',?)", (timestamp,))
+            elif existing != timestamp:
+                raise StoreError("V3 queue cutover cannot change")
+
+    def cutover(self):
+        row = self.db.execute("SELECT value FROM meta WHERE key='v3_cutover'").fetchone()
+        return None if row is None else row[0]
+
+    def is_after_cutover(self, candidate):
+        cutoff = self.cutover()
+        return cutoff is None or (
+            candidate.issue_created_at is not None
+            and issue_creation_time(candidate.issue_created_at) > issue_creation_time(cutoff)
+        )
+
+    def register_worker(self, worker_id, store_id, incarnation_id):
+        """Record a worker after its authenticated storage binding has been verified."""
+        with self.store.transaction():
+            binding = self.db.execute(
+                "SELECT store_id FROM v3_worker_bindings WHERE worker_id=?", (worker_id,)
+            ).fetchone()
+            if binding is None:
+                try:
+                    self.db.execute(
+                        "INSERT INTO v3_worker_bindings VALUES (?,?,?)",
+                        (worker_id, store_id, incarnation_id),
+                    )
+                except sqlite3.IntegrityError as error:
+                    raise StoreError("worker storage already has an identity") from error
+            elif binding["store_id"] != store_id:
+                raise StoreError("worker storage binding changed")
+            else:
+                self.db.execute(
+                    "UPDATE v3_worker_bindings SET incarnation_id=? WHERE worker_id=?",
+                    (incarnation_id, worker_id),
+                )
+
+    def bind_worker(self, assignment_id, worker_id, incarnation_id):
+        """Keep ownership affine, including across worker process replacement."""
+        with self.store.transaction():
+            binding = self.db.execute(
+                "SELECT incarnation_id FROM v3_worker_bindings WHERE worker_id=?", (worker_id,)
+            ).fetchone()
+            if binding is None or binding["incarnation_id"] != incarnation_id:
+                raise StoreError("worker incarnation is stale")
+            if self.global_busy(excluding=assignment_id):
+                raise StoreError("another assignment may own the execution slot")
+            existing = self.db.execute(
+                "SELECT worker_id,generation FROM v3_ownership WHERE assignment_id=?", (assignment_id,)
+            ).fetchone()
+            if existing is not None:
+                if existing["worker_id"] != worker_id:
+                    raise StoreError("assignment already owns a worker binding")
+                return existing["generation"]
+            cursor = self.db.execute(
+                "INSERT INTO v3_ownership SELECT assignment_id,?,1 FROM v3_assignments WHERE assignment_id=?",
+                (worker_id, assignment_id),
+            )
+            if cursor.rowcount != 1:
+                raise StoreError("worker assignment is unknown")
+            return 1
+
+    def reserve_worker_operation(self, assignment_id, worker_id, incarnation_id, generation,
+                                 operation_id, request_digest):
+        """Return whether dispatch is new, or return the existing durable disposition."""
+        with self.store.transaction():
+            self._verify_worker_owner(assignment_id, worker_id, incarnation_id, generation)
+            existing = self.db.execute(
+                "SELECT assignment_id,generation,request_digest,response "
+                "FROM v3_worker_operations WHERE operation_id=?", (operation_id,)
+            ).fetchone()
+            if existing is not None:
+                if tuple(existing)[:3] != (assignment_id, generation, request_digest):
+                    raise StoreError("worker operation identity reused")
+                return False, existing["response"]
+            self.db.execute(
+                "INSERT INTO v3_worker_operations VALUES (?,?,?,?,NULL)",
+                (operation_id, assignment_id, generation, request_digest),
+            )
+            return True, None
+
+    def record_worker_response(self, assignment_id, worker_id, incarnation_id, generation,
+                               operation_id, response):
+        with self.store.transaction():
+            self._verify_worker_owner(assignment_id, worker_id, incarnation_id, generation)
+            cursor = self.db.execute(
+                "UPDATE v3_worker_operations SET response=? "
+                "WHERE assignment_id=? AND generation=? AND operation_id=? AND (response IS NULL OR response=?)",
+                (response, assignment_id, generation, operation_id, response),
+            )
+            if cursor.rowcount != 1:
+                raise StoreError("worker operation response conflicts with durable state")
+
+    def _verify_worker_owner(self, assignment_id, worker_id, incarnation_id, generation):
+        if self.db.execute(
+            "SELECT 1 FROM v3_ownership JOIN v3_worker_bindings USING(worker_id) "
+            "WHERE assignment_id=? AND worker_id=? AND incarnation_id=? AND generation=?",
+            (assignment_id, worker_id, incarnation_id, generation),
+        ).fetchone() is None:
+            raise StoreError("worker frame does not match assignment ownership")
 
     def _validate_legacy_store(self):
         if self.db.execute("PRAGMA user_version").fetchone()[0] != 1:
@@ -100,7 +234,8 @@ class V3Store:
     def command_candidate(self, issue_number):
         """Return the originally claimed command with verified issue provenance."""
         row = self.db.execute(
-            "SELECT issue_number,payload,author_id,app_id FROM v3_commands "
+            "SELECT issue_number,payload,author_id,app_id,node_id, v3_issue_origins.created_at AS issue_created_at "
+            "FROM v3_commands LEFT JOIN v3_issue_origins USING(issue_number) "
             "WHERE issue_number=? AND repository_id=?",
             (issue_number, self.repository_id),
         ).fetchone()
@@ -111,7 +246,8 @@ class V3Store:
         except ValueError as error:
             raise StoreError("stored V3 command is invalid") from error
         return Candidate(row["issue_number"], command=command,
-                         author_id=row["author_id"], app_id=row["app_id"])
+                         author_id=row["author_id"], app_id=row["app_id"],
+                         issue_node_id=row["node_id"], issue_created_at=row["issue_created_at"])
 
     def command_issue(self, command_id):
         row = self.db.execute(
@@ -127,12 +263,16 @@ class V3Store:
         ).fetchone()
         return None if row is None else row["command_issue"]
 
-    def global_busy(self):
-        """Report whether a V3 execution intent or worker turn may be active."""
+    def global_busy(self, *, excluding=None):
+        """Report whether a V3 execution intent or provider turn may be active."""
         return self.db.execute(
-            "SELECT 1 FROM v3_assignments WHERE effect_intent IS NOT NULL "
-            "UNION ALL SELECT 1 FROM v3_sessions WHERE state IN ('running','uncertain') "
-            "UNION ALL SELECT 1 FROM v3_turns WHERE state IN ('dispatching','uncertain') LIMIT 1"
+            "SELECT assignment_id FROM ("
+            "SELECT assignment_id FROM v3_assignments WHERE effect_intent IS NOT NULL "
+            "UNION ALL SELECT assignment_id FROM v3_sessions WHERE state IN ('running','uncertain') "
+            "UNION ALL SELECT assignment_id FROM v3_turns JOIN v3_sessions USING(session_id) "
+            "WHERE v3_turns.state IN ('dispatching','uncertain')"
+            ") WHERE ? IS NULL OR assignment_id<>? LIMIT 1",
+            (excluding, excluding),
         ).fetchone() is not None
 
     def queued_assignments(self):
@@ -256,16 +396,31 @@ class V3Store:
                 "state": assignment["state"]}
 
     def claim(self, candidate, *, grant_id, grant_revision):
-        number, command, reason = candidate.issue_number, candidate.command, candidate.reason
-        if self.seen(number):
-            return False
-        command_id = command.command_id if command else None
-        if command_id and self.db.execute("SELECT 1 FROM v3_commands WHERE command_id=?", (command_id,)).fetchone():
-            command, command_id, reason = None, None, "duplicate_command_id"
-        self.db.execute("INSERT INTO v3_commands VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (number, self.repository_id, command_id, serialize_command(command) if command else None,
-                         reason, candidate.author_id, candidate.app_id, grant_id, grant_revision, _timestamp()))
-        return reason is None
+        with self._transaction_if_needed():
+            number, command, reason = candidate.issue_number, candidate.command, candidate.reason
+            if self.seen(number):
+                return False
+            cutoff = self.cutover()
+            if cutoff is not None and command is not None:
+                if candidate.issue_created_at is None:
+                    command, reason = None, "unverified_issue_creation"
+                elif issue_creation_time(candidate.issue_created_at) <= issue_creation_time(cutoff):
+                    command, reason = None, "pre_cutover"
+                elif self.db.execute("SELECT 1 FROM v3_issue_origins WHERE node_id=?",
+                                     (candidate.issue_node_id,)).fetchone():
+                    command, reason = None, "duplicate_issue_identity"
+            command_id = command.command_id if command else None
+            if command_id and self.db.execute("SELECT 1 FROM v3_commands WHERE command_id=?", (command_id,)).fetchone():
+                command, command_id, reason = None, None, "duplicate_command_id"
+            self.db.execute("INSERT INTO v3_commands VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (number, self.repository_id, command_id, serialize_command(command) if command else None,
+                             reason, candidate.author_id, candidate.app_id, grant_id, grant_revision, _timestamp()))
+            if candidate.issue_node_id is not None:
+                self.db.execute(
+                    "INSERT INTO v3_issue_origins VALUES (?,?,?) ON CONFLICT(node_id) DO NOTHING",
+                    (number, candidate.issue_node_id, candidate.issue_created_at),
+                )
+            return reason is None
 
     def reject_command(self, candidate):
         """Record a denied issue without reserving the supplied command ID."""
@@ -405,15 +560,11 @@ class V3Store:
 
     def assignment_origin(self, assignment_id):
         row = self.db.execute(
-            "SELECT c.issue_number,c.author_id,c.app_id,c.payload FROM v3_commands c "
-            "JOIN v3_assignments a ON a.command_issue=c.issue_number "
+            "SELECT c.issue_number FROM v3_commands c JOIN v3_assignments a ON a.command_issue=c.issue_number "
             "WHERE a.assignment_id=? AND c.repository_id=? AND c.command_id=a.assignment_id",
             (assignment_id, self.repository_id),
         ).fetchone()
-        if row is None:
-            return None
-        return Candidate(row["issue_number"], command=parse_command(row["payload"]),
-                         author_id=row["author_id"], app_id=row["app_id"])
+        return None if row is None else self.command_candidate(row["issue_number"])
 
     def assignment_sessions(self, assignment_id, *, after="", limit=20):
         if type(limit) is not int or not 1 <= limit <= 20:
@@ -603,3 +754,99 @@ class V3Store:
             raise ValueError("verified effect outcomes must clear their intent")
         self.db.execute("UPDATE v3_assignments SET state=?,effect_intent=?,updated_at=? WHERE assignment_id=?",
                         (observed_state, None if clear_intent else expected_intent, _timestamp(), assignment_id))
+
+
+class WorkerOperationStore:
+    """The journal and exclusive lock share the private worker session volume."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.lock = ControllerLock(directory / "session-owner.lock")
+
+    def __enter__(self):
+        self.lock.__enter__()
+        try:
+            self.db = sqlite3.connect(self.directory / "operations.sqlite3", isolation_level=None)
+            self.db.execute("PRAGMA synchronous=FULL")
+            with _Transaction(self.db):
+                self.db.execute(
+                    "CREATE TABLE IF NOT EXISTS worker_identity "
+                    "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL)"
+                )
+                self.db.execute(
+                    "CREATE TABLE IF NOT EXISTS assignment_owners "
+                    "(assignment_id TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation > 0))"
+                )
+                self.db.execute(
+                    "CREATE TABLE IF NOT EXISTS operations "
+                    "(operation_id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL, "
+                    "generation INTEGER NOT NULL, request_digest TEXT NOT NULL, response TEXT)"
+                )
+                self.db.execute("INSERT OR IGNORE INTO worker_identity VALUES (1,?)", (secrets.token_hex(32),))
+                self.store_id = self.db.execute("SELECT store_id FROM worker_identity WHERE singleton=1").fetchone()[0]
+                if not re.fullmatch(r"[0-9a-f]{64}", self.store_id):
+                    raise StoreError("incompatible worker storage identity")
+        except BaseException:
+            if hasattr(self, "db"):
+                self.db.close()
+            self.lock.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            self.db.close()
+        finally:
+            self.lock.__exit__(exc_type, exc_value, traceback)
+
+    def _verify_generation(self, assignment_id, generation, *, establish):
+        row = self.db.execute("SELECT generation FROM assignment_owners WHERE assignment_id=?",
+                              (assignment_id,)).fetchone()
+        if row is not None:
+            if row[0] != generation:
+                raise StoreError("worker ownership generation changed")
+        elif generation != 1:
+            raise StoreError("worker assignment lacks generation evidence")
+        elif establish:
+            self.db.execute("INSERT INTO assignment_owners VALUES (?,?)", (assignment_id, generation))
+
+    def verify_snapshot_owner(self, assignment_id, generation):
+        with _Transaction(self.db):
+            self._verify_generation(assignment_id, generation, establish=True)
+
+    def reserve(self, operation_id, assignment_id, generation, request_digest):
+        """Persist the operation before invoking the runner."""
+        with _Transaction(self.db):
+            self._verify_generation(assignment_id, generation, establish=True)
+            status, response = self.status(operation_id, assignment_id, generation, request_digest)
+            if status != "absent":
+                return status, response
+            self.db.execute("INSERT INTO operations VALUES (?,?,?,?,NULL)",
+                            (operation_id, assignment_id, generation, request_digest))
+            return "reserved", None
+
+    def status(self, operation_id, assignment_id, generation, request_digest):
+        self._verify_generation(assignment_id, generation, establish=False)
+        row = self.db.execute(
+            "SELECT assignment_id,generation,request_digest,response FROM operations WHERE operation_id=?",
+            (operation_id,),
+        ).fetchone()
+        if row is None:
+            return "absent", None
+        if row[:3] != (assignment_id, generation, request_digest):
+            raise StoreError("worker operation binding changed")
+        if row[3] is None:
+            return "uncertain", None
+        return "completed", row[3]
+
+    def finish(self, operation_id, assignment_id, generation, request_digest, response):
+        if not isinstance(response, str):
+            raise StoreError("operation response must be serialized")
+        with _Transaction(self.db):
+            cursor = self.db.execute(
+                "UPDATE operations SET response=? WHERE operation_id=? AND assignment_id=? AND generation=? "
+                "AND request_digest=? AND (response IS NULL OR response=?)",
+                (response, operation_id, assignment_id, generation, request_digest, response),
+            )
+            if cursor.rowcount != 1:
+                raise StoreError("worker operation response conflicts with durable state")

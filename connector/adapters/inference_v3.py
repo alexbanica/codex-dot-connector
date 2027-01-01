@@ -410,3 +410,172 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def provider_connect_target(request_line, permitted_hosts):
+    """Authorize only exact HTTPS CONNECT targets from operator configuration."""
+    import ipaddress
+    import re
+
+    match = re.fullmatch(rb"CONNECT ([a-z0-9][a-z0-9.-]{0,252}):443 HTTP/1\.[01]\r\n", request_line)
+    if match is None:
+        raise InferenceBridgeError("inference destination rejected")
+    hostname = match[1].decode("ascii")
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        if hostname in permitted_hosts:
+            return hostname
+    raise InferenceBridgeError("inference destination rejected")
+
+
+def dial_inference_provider(hostname, *, timeout):
+    import ipaddress
+
+    addresses = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    if not addresses or any(not ipaddress.ip_address(address[0]).is_global
+                            for _family, _kind, _protocol, _canon, address in addresses):
+        raise InferenceBridgeError("inference provider resolved outside the public Internet")
+    for family, kind, protocol, _canon, address in addresses:
+        connection = socket.socket(family, kind, protocol)
+        connection.settimeout(timeout)
+        try:
+            connection.connect(address)
+        except OSError:
+            connection.close()
+        else:
+            return connection
+    raise InferenceBridgeError("inference provider connection failed")
+
+
+class InferenceEgressGateway:
+    """Loopback HTTPS tunnel with fixed, operator-approved provider destinations."""
+
+    MAX_HEADER_BYTES = 8192
+    MAX_TUNNEL_BYTES = 128 * 1024 * 1024
+    MAX_TUNNELS = 4
+
+    def __init__(self, port, permitted_hosts, *, timeout=10, dial=dial_inference_provider):
+        if type(port) is not int or not 1 <= port <= 65535 or not permitted_hosts:
+            raise InferenceBridgeError("invalid inference egress gateway configuration")
+        self.port = port
+        self.hosts = frozenset(permitted_hosts)
+        for host in self.hosts:
+            provider_connect_target(f"CONNECT {host}:443 HTTP/1.1\r\n".encode("ascii"), self.hosts)
+        self.timeout = timeout
+        self.dial = dial
+        self._slots = threading.BoundedSemaphore(self.MAX_TUNNELS)
+
+    def __enter__(self):
+        gateway = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            rbufsize = 0
+
+            def handle(self):
+                self.connection.settimeout(gateway.timeout)
+                try:
+                    limit = gateway.MAX_HEADER_BYTES
+                    raw = self.rfile.readline(limit + 1)
+                    hostname = provider_connect_target(raw, gateway.hosts)
+                    remaining = limit - len(raw)
+                    while remaining > 0:
+                        header = self.rfile.readline(remaining + 1)
+                        if header == b"\r\n":
+                            if remaining < len(header):
+                                raise InferenceBridgeError("inference request header exceeds limit")
+                            break
+                        if not header.endswith(b"\r\n") or b":" not in header:
+                            raise InferenceBridgeError("invalid inference request header")
+                        remaining -= len(header)
+                    else:
+                        raise InferenceBridgeError("inference request header exceeds limit")
+                    upstream = gateway.dial(hostname, timeout=gateway.timeout)
+                except (OSError, InferenceBridgeError):
+                    self.connection.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    return
+                with upstream:
+                    self.connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    gateway._relay(self.connection, upstream)
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+            request_queue_size = 4
+
+            def process_request(self, connection, address):
+                if not gateway._slots.acquire(blocking=False):
+                    self.shutdown_request(connection)
+                    return
+                try:
+                    super().process_request(connection, address)
+                except BaseException:
+                    gateway._slots.release()
+                    raise
+
+            def process_request_thread(self, connection, address):
+                try:
+                    super().process_request_thread(connection, address)
+                finally:
+                    gateway._slots.release()
+
+        self._server = Server(("127.0.0.1", self.port), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join()
+
+    def _relay(self, client, upstream):
+        remaining = self.MAX_TUNNEL_BYTES
+        peers = {client: upstream, upstream: client}
+        with selectors.DefaultSelector() as selector:
+            for peer in peers:
+                selector.register(peer, selectors.EVENT_READ)
+            try:
+                while remaining > 0:
+                    ready = selector.select(timeout=60)
+                    if not ready:
+                        return
+                    for selection, _ in ready:
+                        chunk = selection.fileobj.recv(min(65536, remaining))
+                        if not chunk:
+                            return
+                        peers[selection.fileobj].sendall(chunk)
+                        remaining -= len(chunk)
+                        if remaining == 0:
+                            return
+            except OSError:
+                return
+
+
+def install_inference_egress_policy(inference_uid, gateway_port):
+    """Install a fail-closed output restriction in the controller network namespace."""
+    if (type(inference_uid) is not int or inference_uid <= 0
+            or type(gateway_port) is not int or not 1 <= gateway_port <= 65535):
+        raise InferenceBridgeError("invalid inference egress identity")
+    owner = ["-m", "owner", "--uid-owner", str(inference_uid)]
+    # Append only inside a dedicated chain, then put the owner jump before any
+    # broader OUTPUT policy. The untrusted context is not started until both
+    # address families are protected.
+    chain = "CODEX_BETA5_INFERENCE"
+    tools = (("/usr/sbin/iptables", "127.0.0.1/32"), ("/usr/sbin/ip6tables", "::1/128"))
+    for executable, loopback in tools:
+        arguments = [
+            ["-N", chain],
+            ["-A", chain, "-o", "lo", "-d", loopback, "-p", "tcp", "--dport", str(gateway_port), "-j", "ACCEPT"]
+            if loopback == "127.0.0.1/32" else None,
+            ["-A", chain, "-j", "REJECT"],
+            ["-I", "OUTPUT", "1", *owner, "-j", chain],
+        ]
+        for argument in arguments:
+            if argument is None:
+                continue
+            try:
+                subprocess.run([executable, "-w", "2", *argument], check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               stdin=subprocess.DEVNULL, timeout=5, env={})
+            except (OSError, subprocess.SubprocessError) as error:
+                raise InferenceBridgeError("cannot enforce inference egress policy") from error

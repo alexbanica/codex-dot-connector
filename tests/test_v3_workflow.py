@@ -26,6 +26,28 @@ class WorkflowStageTests(unittest.TestCase):
             digest = stage_workflow(source, 'e1720426a27e48b0df4a8aeab7303522886d29a9', Path(temporary) / 'codex')
             self.assertEqual(len(digest), 64)
 
+    def test_beta5_explorer_derivation_preserves_the_native_profile(self):
+        from connector.adapters.app_server_v3 import load_beta5_explorer_policy, load_role_policy
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "explorer.toml"
+            native = (
+                'name="explorer"\nmodel="gpt-6-luna"\nmodel_reasoning_effort="high"\n'
+                'sandbox_mode="read-only"\ndeveloper_instructions="""\n'
+                'Gather bounded evidence with provenance.\n\n'
+                'Suppress routine child commentary. Use the Herdr handoff contract.\n"""\n'
+            ).encode()
+            path.write_bytes(native)
+            original = load_role_policy(path, "explorer")
+            derived = load_beta5_explorer_policy(path)
+            self.assertEqual((derived.model, derived.reasoning_effort, derived.sandbox_ceiling),
+                             (original.model, original.reasoning_effort, original.sandbox_ceiling))
+            self.assertNotEqual(derived.definition_digest, original.definition_digest)
+            self.assertIn("V3 turn outcome contract", derived.developer_instructions)
+            self.assertNotIn("Herdr handoff contract", derived.developer_instructions)
+            self.assertIn("Gather bounded evidence with provenance.", derived.developer_instructions)
+            self.assertEqual(path.read_bytes(), native)
+
     def test_refuses_nonempty_or_symlink_codex_home(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary) / "codex"

@@ -209,7 +209,7 @@ class ProjectWorkerTests(unittest.TestCase):
    marker=workspace.with_name(workspace.name+'.commit')
    marker.write_text(commit);marker.chmod(0o400)
    worker=ProjectWorker(workflow_home=workflow,snapshot_root=snapshots,evidence_root=root/'evidence',
-                        profile_digest='b'*64,allowed_roles={'developer':'c'*64},
+                        profile_digest='b'*64,allowed_roles={'developer':hashlib.sha256(role_path.read_bytes()).hexdigest()},
                         grants={assignment:(repo,commit)})
    worker.readiness=Mock(return_value={'ready':True})
    with patch('connector.worker_v3.V3AppServer') as app_class, \
@@ -233,3 +233,33 @@ class ProjectWorkerTests(unittest.TestCase):
    self.assertEqual(session.create.call_count,1)
    self.assertEqual(session.start_turn.call_count,2)
    self.assertEqual(app.register_v3_dispatcher.call_count,1)
+
+
+class WorkerToolForwardingTests(unittest.TestCase):
+    def test_gateway_requires_correlated_receipt_without_fallback(self):
+        from unittest.mock import Mock
+        from connector.adapters.app_server_v3 import V3WorkerToolDispatcher
+        from connector.adapters.app_server import AppServerError
+
+        session = Mock(thread_id="thread", turn_id="turn", evidence_binding=("assignment", "snapshot", "profile"))
+        args = {
+            "threadId": "thread", "turnId": "turn", "callId": "call", "namespace": "",
+            "tool": "read_file", "arguments": {"path": "README.md"},
+        }
+        forward = Mock(return_value={
+            "assignment_id": "assignment", "workspace_id": "snapshot", "thread_id": "thread",
+            "turn_id": "turn", "call_id": "call", "tool": "read_file",
+            "result": {"snapshot_id": "snapshot", "content": "fixture"},
+        })
+        dispatcher = V3WorkerToolDispatcher(session, forward, authorize=lambda: True)
+        self.assertTrue(dispatcher.handle(args)["success"])
+        session.tool_evidence.record.assert_called_once()
+        forward.side_effect = OSError("worker disconnected")
+        with self.assertRaises(OSError):
+            dispatcher.handle(args)
+        session.tool_evidence.record.assert_called_once()
+        forward.side_effect = None
+        forward.return_value["turn_id"] = "stale"
+        with self.assertRaises(AppServerError):
+            dispatcher.handle(args)
+        session.tool_evidence.record.assert_called_once()

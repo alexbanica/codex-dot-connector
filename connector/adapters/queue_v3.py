@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 
-from ..domain.v3 import Candidate
+from ..domain.v3 import Candidate, issue_creation_time
 from . import protocol_v3
 from .github import CommentHistoryUnavailable, GitHubClient, GitHubError
 
@@ -10,8 +10,9 @@ TITLE_PREFIX = "codex-dot-v3:"
 
 
 class V3Queue:
-    def __init__(self, client: GitHubClient, config):
+    def __init__(self, client: GitHubClient, config, *, cutover=None):
         self.client, self.config = client, config
+        self.cutover = None if cutover is None else issue_creation_time(cutover)
 
     def candidates(self, seen=lambda _number: False) -> Iterator[Candidate]:
         if not self.config.v3.enabled:
@@ -52,12 +53,27 @@ class V3Queue:
                     or not original["title"].startswith(TITLE_PREFIX)):
                 yield Candidate(number, reason="edited_issue")
                 continue
+            creation = {}
+            if self.cutover is not None:
+                created_at = issue.get("created_at")
+                try:
+                    created = issue_creation_time(created_at)
+                except ValueError:
+                    yield Candidate(number, reason="unverified_issue_creation")
+                    continue
+                if original.get("id") != node_id or original.get("createdAt") != created_at:
+                    yield Candidate(number, reason="unverified_issue_creation")
+                    continue
+                creation = {"issue_node_id": node_id, "issue_created_at": created_at}
+                if created <= self.cutover:
+                    yield Candidate(number, reason="pre_cutover", **creation)
+                    continue
             try:
                 command = protocol_v3.parse_command(issue["body"])
             except (KeyError, protocol_v3.ProtocolError):
                 yield Candidate(number, reason="invalid_schema")
             else:
-                yield Candidate(number, command=command, author_id=author_id, app_id=app_id)
+                yield Candidate(number, command=command, author_id=author_id, app_id=app_id, **creation)
 
     def deliver(self, number: int, body: str) -> bool:
         if not isinstance(body, str) or len(body.encode("utf-8")) > protocol_v3.MAX_EVENT_BYTES:

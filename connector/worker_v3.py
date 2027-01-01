@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -19,9 +20,11 @@ from .adapters.app_server_v3 import (
     V3DynamicToolDispatcher,
     V3RoleSession,
     V3_OUTCOME_SCHEMA,
+    load_beta5_explorer_policy,
     load_role_policy,
 )
-from .adapters.runner_v3 import SnapshotReader
+from .adapters.repositories_v3 import WorkspaceSnapshot, install_transferred_snapshot, snapshot_content_digest
+from .adapters.runner_v3 import ConfinedSnapshotReader, SnapshotReader, restrict_worker_network
 from .adapters.limits_v3 import (
     INFERENCE_CPU_MILLIS, INFERENCE_MEMORY_MIB, INFERENCE_PROCESSES, MIB, cgroup_ceilings,
 )
@@ -148,9 +151,11 @@ class ProjectWorker:
         output_limit_bytes: int = 1048576,
         workflow_revision: str | None = None,
         evidence_root: Path | None = None,
+        require_transferred_snapshots: bool = False,
     ):
         self.workflow_home = workflow_home.resolve(strict=True)
         self.snapshot_root = snapshot_root.resolve(strict=True)
+        self.require_transferred_snapshots = require_transferred_snapshots
         self.tool_evidence = ToolEvidenceJournal(evidence_root or Path(os.environ.get(
             "CODEX_DOT_V3_EVIDENCE_ROOT", "/var/lib/connector-v3-evidence",
         )))
@@ -173,6 +178,37 @@ class ProjectWorker:
         self._verified_runtime = None
         self._timers = {}
 
+    def _load_role(self, role):
+        role_file = self.workflow_home / "agents" / f"{role}.toml"
+        if self.require_transferred_snapshots:
+            if role != "explorer":
+                raise AppServerError("beta5 requires the Explorer role")
+            return load_beta5_explorer_policy(role_file)
+        return load_role_policy(role_file, role)
+
+    def _tool_reader(self, assignment_id, workspace, workspace_id):
+        if not self.require_transferred_snapshots:
+            return SnapshotReader(workspace, workspace_id)
+        repository_id, revision, _ = self._expected_workspace(assignment_id)
+        marker = workspace.with_name(workspace.name + ".content")
+        snapshot = WorkspaceSnapshot(workspace_id, workspace, revision, repository_id, "read", assignment_id,
+                                     marker.read_text(encoding="ascii"))
+        return ConfinedSnapshotReader(snapshot)
+
+    @staticmethod
+    def _verify_confined_reader():
+        with tempfile.TemporaryDirectory(prefix="v3-reader-preflight-") as directory:
+            probe = Path(directory) / "snapshot"
+            probe.mkdir(mode=0o550)
+            snapshot = WorkspaceSnapshot("0" * 64, probe, "0" * 40, "fixture", "read", "fixture",
+                                         snapshot_content_digest(probe))
+            reader = ConfinedSnapshotReader(snapshot)
+            try:
+                if reader.list_files().get("entries") != []:
+                    raise AppServerError("confined tool reader preflight failed")
+            finally:
+                reader.close()
+
     def readiness(self) -> dict:
         isolation = self._read_isolation_profile()
         if isolation is None:
@@ -189,12 +225,14 @@ class ProjectWorker:
                          != self.workflow_revision)):
                 return {"ready": False, "reason": "workflow_revision_unverified"}
             role_digests = {
-                role: load_role_policy(self.workflow_home / "agents" / f"{role}.toml", role).definition_digest
+                role: self._load_role(role).definition_digest
                 for role in sorted(self.allowed_roles)
             }
             socket_info = self.inference_socket_path.stat()
             runtime = (socket_info.st_dev, socket_info.st_ino, socket_info.st_ctime_ns, digest)
             if runtime != self._verified_runtime:
+                if self.require_transferred_snapshots:
+                    self._verify_confined_reader()
                 with tempfile.TemporaryDirectory(prefix="v3-inference-check-") as directory:
                     probe = V3AppServer(
                         Path(directory), self.codex_executable,
@@ -205,7 +243,7 @@ class ProjectWorker:
                         if not role_digests:
                             raise AppServerError("no pinned V3 role is enabled")
                         role = sorted(role_digests)[0]
-                        policy = load_role_policy(self.workflow_home / "agents" / f"{role}.toml", role)
+                        policy = self._load_role(role)
                         session = V3RoleSession(probe, Path(directory), policy, isolation_verified=True)
                         session._verify_runtime_controls(10)
                     finally:
@@ -258,20 +296,26 @@ class ProjectWorker:
                 role = payload["role"]
                 if self.allowed_roles.get(role) is None:
                     raise ValueError("role is not enabled")
-                role_file = self.workflow_home / "agents" / f"{role}.toml"
-                policy = load_role_policy(role_file, role)
+                policy = self._load_role(role)
+                if policy.definition_digest != self.allowed_roles[role]:
+                    raise AppServerError("worker role digest mismatch")
                 app = V3AppServer(workspace, self.codex_executable, proxy_socket_path=self.inference_socket_path)
                 session = V3RoleSession(
                     app, workspace, policy, isolation_verified=True,
                     tool_evidence=self.tool_evidence,
                     evidence_binding=(assignment, workspace_id, policy.definition_digest),
                 )
-                reader = SnapshotReader(workspace, workspace_id)
+                reader = self._tool_reader(assignment, workspace, workspace_id)
                 dispatcher = V3DynamicToolDispatcher(
                     session, reader, authorize=lambda: self._authorized(assignment, role),
                 )
-                thread_id = session.create(30)
-                app.register_v3_dispatcher(thread_id, dispatcher)
+                try:
+                    thread_id = session.create(30)
+                    app.register_v3_dispatcher(thread_id, dispatcher)
+                except BaseException:
+                    reader.close()
+                    app.shutdown()
+                    raise
                 self._sessions[key] = (session, dispatcher, thread_id, policy.definition_digest)
                 self._readers[key] = reader
                 return {"thread_id": thread_id, "role_digest": policy.definition_digest}
@@ -389,7 +433,9 @@ class ProjectWorker:
             raise ValueError("role is not enabled")
         if turn_id is None:
             raise AppServerError("unknown turn after worker restart")
-        policy = load_role_policy(self.workflow_home / "agents" / f"{role}.toml", role)
+        policy = self._load_role(role)
+        if policy.definition_digest != self.allowed_roles[role]:
+            raise AppServerError("worker role digest mismatch")
         app = V3AppServer(
             workspace, self.codex_executable,
             proxy_socket_path=self.inference_socket_path,
@@ -400,9 +446,14 @@ class ProjectWorker:
             tool_evidence=self.tool_evidence,
             evidence_binding=(assignment_id, workspace_id, policy.definition_digest),
         )
-        session.resume(thread_id, turn_id, policy.definition_digest, 30,
-                       output_schema=V3_OUTCOME_SCHEMA)
-        reader = SnapshotReader(workspace, workspace_id)
+        reader = self._tool_reader(assignment_id, workspace, workspace_id)
+        try:
+            session.resume(thread_id, turn_id, policy.definition_digest, 30,
+                           output_schema=V3_OUTCOME_SCHEMA)
+        except BaseException:
+            reader.close()
+            app.shutdown()
+            raise
         dispatcher = V3DynamicToolDispatcher(
             session, reader, authorize=lambda: self._authorized(assignment_id, role),
         )
@@ -411,8 +462,18 @@ class ProjectWorker:
         self._readers[key] = reader
         return session, dispatcher, thread_id, policy.definition_digest
 
-    def _workspace(self, assignment_id: str, workspace_id: str) -> Path:
-        import hashlib
+    def accept_snapshot(self, assignment_id, metadata, stream):
+        repository_id, revision, expected = self._expected_workspace(assignment_id)
+        role = metadata["role"]
+        if (metadata["workspace_id"] != expected or metadata["repository_id"] != repository_id
+                or metadata["revision"] != revision or not isinstance(role, str)
+                or role not in self.allowed_roles or not self._authorized(assignment_id, role)):
+            raise ValueError("snapshot transfer authority or identity mismatch")
+        return install_transferred_snapshot(stream, self.snapshot_root, assignment_id=assignment_id,
+                                            repository_id=repository_id, revision=revision,
+                                            content_sha256=metadata["content_sha256"])
+
+    def _expected_workspace(self, assignment_id):
         grant = self.grants.get(assignment_id)
         if grant is None:
             raise ValueError("assignment grant is unavailable")
@@ -420,6 +481,10 @@ class ProjectWorker:
         expected = hashlib.sha256(
             f"{assignment_id}\0{repository_id}\0{revision}".encode("utf-8"),
         ).hexdigest()
+        return repository_id, revision, expected
+
+    def _workspace(self, assignment_id: str, workspace_id: str) -> Path:
+        _, revision, expected = self._expected_workspace(assignment_id)
         if workspace_id != expected:
             raise ValueError("snapshot binding mismatch")
         path = self.snapshot_root / expected
@@ -432,6 +497,11 @@ class ProjectWorker:
             raise ValueError("snapshot contains unsafe entries")
         if any(item.stat().st_mode & 0o222 for item in (path, *path.rglob("*"))):
             raise ValueError("snapshot is writable")
+        if self.require_transferred_snapshots:
+            content_marker = path.with_name(path.name + ".content")
+            if (content_marker.is_symlink() or not content_marker.is_file()
+                    or content_marker.read_text(encoding="ascii") != snapshot_content_digest(path)):
+                raise ValueError("snapshot content marker mismatch")
         return path.resolve(strict=True)
 
     def _read_isolation_profile(self) -> dict | None:
@@ -566,6 +636,7 @@ def main() -> None:
             current = load_controller_config(config_path).v3
             return (current.enabled and assignment in config.v3.grant_map
                     and current.grant_map.get(assignment) == config.v3.grant_map[assignment]
+                    and role in config.v3.grant_map[assignment].permitted_roles
                     and role in roles and current.role_profile_map.get(role) == config.v3.role_profile_map[role])
         except (OSError, ValueError):
             return False
@@ -673,3 +744,122 @@ class ProjectWorkerClient:
         if not isinstance(response, dict) or response.get("ok") is not True:
             raise AppServerError("V3 worker rejected request")
         return response
+
+
+class TypedToolWorker:
+    """Worker-side execution for the credential-free, read-only service."""
+
+    def __init__(self, snapshot_root):
+        self.snapshot_root = snapshot_root
+        self.snapshot = None
+        self.reader = None
+
+    def close(self):
+        if self.reader is not None:
+            self.reader.close()
+            self.reader = None
+        self.snapshot = None
+
+    def accept_snapshot(self, assignment_id, metadata, stream):
+        if metadata["role"] != "explorer":
+            raise ValueError("worker only supports read-only Explorer assignments")
+        expected = hashlib.sha256(
+            f"{assignment_id}\0{metadata['repository_id']}\0{metadata['revision']}".encode("utf-8"),
+        ).hexdigest()
+        if expected != metadata["workspace_id"]:
+            raise ValueError("worker snapshot binding mismatch")
+        snapshot = install_transferred_snapshot(
+            stream, self.snapshot_root, assignment_id=assignment_id,
+            repository_id=metadata["repository_id"], revision=metadata["revision"],
+            content_sha256=metadata["content_sha256"],
+        )
+        if self.snapshot == snapshot and self.reader is not None:
+            return
+        self.close()
+        self.reader = ConfinedSnapshotReader(snapshot)
+        self.snapshot = snapshot
+
+    def invoke(self, assignment_id, request):
+        fields = {"workspace_id", "thread_id", "turn_id", "call_id", "tool", "arguments"}
+        if (set(request) != fields or self.snapshot is None or self.reader is None
+                or self.snapshot.assignment_id != assignment_id
+                or self.snapshot.workspace_id != request["workspace_id"]):
+            raise ValueError("worker tool assignment binding mismatch")
+        from .adapters.ipc_v3 import _valid_worker_id
+
+        if any(not _valid_worker_id(request[key]) for key in ("thread_id", "turn_id", "call_id")):
+            raise ValueError("invalid native tool identifiers")
+        handlers = {
+            "list_files": self.reader.list_files,
+            "read_file": self.reader.read_file,
+            "search_text": self.reader.search_text,
+        }
+        tool = request["tool"]
+        if not isinstance(tool, str) or tool not in handlers or not isinstance(request["arguments"], dict):
+            raise ValueError("unsupported worker tool request")
+        result = handlers[tool](**request["arguments"])
+        if result.get("snapshot_id") != self.snapshot.workspace_id:
+            raise ValueError("tool result snapshot binding mismatch")
+        return {
+            "assignment_id": assignment_id, "workspace_id": self.snapshot.workspace_id,
+            "thread_id": request["thread_id"], "turn_id": request["turn_id"], "call_id": request["call_id"],
+            "tool": tool, "result": result,
+        }
+
+
+def run_tool_worker(*, socket_path, worker_id, controller_uid, state_dir, stop):
+    """Reconnect local IPC without replacing the private worker journal."""
+    from uuid import uuid4
+
+    from .adapters.ipc_v3 import V3IPCError, serve_worker_connection
+    from .adapters.store_v3 import WorkerOperationStore
+
+    if controller_uid <= 0 or os.geteuid() in (0, controller_uid):
+        raise RuntimeError("worker and controller identities must be distinct and unprivileged")
+    if _worker_isolation() is not True:
+        raise RuntimeError("worker network and privilege isolation is unverified")
+    restrict_worker_network()
+    ProjectWorker._verify_confined_reader()
+    limits = cgroup_ceilings()
+    if limits["memory_limit_bytes"] > 6 * 1024 * MIB:
+        raise RuntimeError("worker cgroup memory exceeds the beta5 limit")
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = state_dir.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o077):
+        raise RuntimeError("worker state directory is not private")
+    worker = TypedToolWorker(state_dir / "snapshots")
+    incarnation_id = uuid4().hex
+    try:
+        with WorkerOperationStore(state_dir) as journal:
+            while not stop.is_set():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                        connection.settimeout(30)
+                        connection.connect(str(socket_path))
+                        with connection.makefile("rb") as reader:
+                            serve_worker_connection(
+                                connection, reader, worker_id=worker_id, incarnation_id=incarnation_id,
+                                journal=journal, readiness={"ready": True, **limits},
+                                invoke=worker.invoke, controller_uid=controller_uid,
+                                accept_snapshot=worker.accept_snapshot,
+                            )
+                except (OSError, V3IPCError):
+                    stop.wait(1)
+    finally:
+        worker.close()
+
+
+def _worker_isolation():
+    """Verify the runtime supplied a credential-free, network-isolated worker."""
+    status = Path("/proc/self/status").read_text(encoding="ascii").splitlines()
+    fields = dict(line.split(":", 1) for line in status)
+    interfaces = {path.name for path in Path("/sys/class/net").iterdir()}
+    forbidden = {"GITHUB_TOKEN", "GITHUB_TOKEN_FILE", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"}
+    return (
+        fields.get("CapEff", "").strip() == "0000000000000000"
+        and fields.get("CapBnd", "").strip() == "0000000000000000"
+        and fields.get("NoNewPrivs", "").strip() == "1"
+        and interfaces == {"lo"}
+        and not forbidden.intersection(os.environ)
+    )

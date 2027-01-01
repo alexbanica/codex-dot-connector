@@ -80,17 +80,14 @@ class GitHubProviderVerifier:
                 and data["full_name"].casefold() == "/".join(segments).casefold())
 
 
-class RepositoryFetchService:
-    """Serve readiness and pinned snapshot requests from the private broker socket."""
+class LocalRepositoryFetcher:
+    """Prepare snapshots inside the credential-owning controller."""
 
-    def __init__(self, socket_path: Path, broker: RepositoryBroker, grants: dict[str, RepositoryGrant],
-                 *, controller_uid: int | None = None, disk_limit_mb: int | None = None):
-        self.socket_path = Path(socket_path)
+    def __init__(self, broker: RepositoryBroker, grants: dict[str, RepositoryGrant], *,
+                 disk_limit_mb: int | None = None):
         self.broker = broker
         self.grants = dict(grants)
-        self.controller_uid = controller_uid
         self.disk_limit_mb = disk_limit_mb
-        self._server = None
         self._prepare_lock = threading.Lock()
 
     @classmethod
@@ -109,15 +106,13 @@ class RepositoryFetchService:
             item.canonical_remote: item.credential_file for item in config.repositories
             if item.credential_file is not None
         })
-        broker = RepositoryBroker(registrations, root, verifier)
-        return cls(config.broker_socket_path, broker, grants, controller_uid=12001,
-                   disk_limit_mb=config.disk_limit_mb)
+        return cls(RepositoryBroker(registrations, root, verifier), grants, disk_limit_mb=config.disk_limit_mb)
 
     def readiness(self) -> bool:
         if self.disk_limit_mb is not None:
             try:
                 paths = (self.broker.root, self.broker.root / "snapshots")
-                if filesystem_ceiling(paths) > (self.disk_limit_mb - INFERENCE_DISK_MIB) * MIB:
+                if filesystem_ceiling(paths) > self.disk_limit_mb * MIB:
                     return False
             except OSError:
                 return False
@@ -126,6 +121,37 @@ class RepositoryFetchService:
                         and grant.repository_id in self.broker.registrations
                         and grant.starting_commit in self.broker.registrations[grant.repository_id].allowed_revisions
                         for grant in self.grants.values()))
+
+    def prepare(self, assignment_id: str, repository_id: str, revision: str) -> WorkspaceSnapshot:
+        grant = self.grants.get(assignment_id)
+        if grant is None or grant.repository_id != repository_id or grant.starting_commit != revision:
+            raise FetchServiceError("grant mismatch")
+        with self._prepare_lock:
+            if self.disk_limit_mb is not None and not self.readiness():
+                raise FetchServiceError("repository storage limits are unavailable")
+            return self.broker.prepare(assignment_id, repository_id, revision, "read", grant)
+
+
+class RepositoryFetchService:
+    """Serve the preceding private broker socket while its callers migrate."""
+
+    def __init__(self, socket_path: Path, broker: RepositoryBroker, grants: dict[str, RepositoryGrant],
+                 *, controller_uid: int | None = None, disk_limit_mb: int | None = None):
+        self.socket_path = Path(socket_path)
+        self.controller_uid = controller_uid
+        self.fetcher = LocalRepositoryFetcher(
+            broker, grants, disk_limit_mb=None if disk_limit_mb is None else disk_limit_mb - INFERENCE_DISK_MIB,
+        )
+        self._server = None
+
+    @classmethod
+    def from_config(cls, config, root: Path):
+        fetcher = LocalRepositoryFetcher.from_config(config, root)
+        return cls(config.broker_socket_path, fetcher.broker, fetcher.grants, controller_uid=12001,
+                   disk_limit_mb=config.disk_limit_mb)
+
+    def readiness(self) -> bool:
+        return self.fetcher.readiness()
 
     def serve_forever(self):
         path = self.socket_path
@@ -191,13 +217,7 @@ class RepositoryFetchService:
                 or not isinstance(repository_id, str) or not _ID.fullmatch(repository_id)
                 or not isinstance(revision, str) or not _COMMIT.fullmatch(revision)):
             raise FetchServiceError("invalid request")
-        grant = self.grants.get(assignment_id)
-        if grant is None or grant.repository_id != repository_id or grant.starting_commit != revision:
-            raise FetchServiceError("grant mismatch")
-        with self._prepare_lock:
-            if self.disk_limit_mb is not None and not self.readiness():
-                raise FetchServiceError("broker resource limits are unavailable")
-            snapshot = self.broker.prepare(assignment_id, repository_id, revision, "read", grant)
+        snapshot = self.fetcher.prepare(assignment_id, repository_id, revision)
         return {"ok": True, "snapshot": _snapshot_json(snapshot)}
 
 

@@ -437,6 +437,9 @@ class ProjectLifecycle:
                 return
             command = candidate.command
             if command is None:
+                if candidate.reason == "pre_cutover":
+                    with self.ledger.transaction():
+                        self.ledger.claim(candidate, grant_id=None, grant_revision=None)
                 continue
             if command.kind == "assign":
                 self._assign(candidate)
@@ -472,6 +475,9 @@ class ProjectLifecycle:
         identifier = assignment["assignment_id"]
         candidate = self.ledger.assignment_origin(identifier)
         if candidate is None or not self._ready():
+            return
+        if not self.ledger.is_after_cutover(candidate):
+            self.ledger.transition(identifier, "blocked", reason="pre_cutover")
             return
         try:
             self._authority(candidate, assignment)

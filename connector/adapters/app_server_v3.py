@@ -1,5 +1,6 @@
 """V3 role and turn policy validation."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import json
 import hashlib,tomllib,os
 from pathlib import Path
 from .app_server import AppServer, AppServerError
@@ -179,6 +180,36 @@ def load_role_policy(path:Path,role:str)->RolePolicy:
     except (ValueError,UnicodeError): raise AppServerError('invalid role definition') from None
     if data.get('name')!=role or data.get('sandbox_mode','read-only') != 'read-only' or not isinstance(data.get('developer_instructions'),str): raise AppServerError('role policy mismatch')
     return RolePolicy(role,data.get('model',''),data.get('model_reasoning_effort','high'),data['developer_instructions'],hashlib.sha256(raw).hexdigest(),data.get('sandbox_mode','read-only'))
+
+
+def load_beta5_explorer_policy(path: Path) -> RolePolicy:
+    """Derive the connector outcome profile without changing the staged native role."""
+    native = load_role_policy(path, "explorer")
+    research, separator, _ = native.developer_instructions.partition(
+        "\nSuppress routine child commentary."
+    )
+    if not separator or not research.strip() or not native.model:
+        raise AppServerError("unrecognized native Explorer profile")
+    instructions = research.rstrip() + """
+
+Use the V3 turn outcome contract for the final reply. When more information is
+needed, return a waiting outcome with one scoped question so the controller can
+record its correlation. For a completed assignment return the requested concise
+result and cite exact paths and line ranges from the assigned snapshot. Report
+unavailable evidence with the applicable V3 outcome instead of inventing it.
+"""
+    definition = {
+        "native_definition_sha256": native.definition_digest,
+        "role": native.role,
+        "model": native.model,
+        "reasoning_effort": native.reasoning_effort,
+        "sandbox": native.sandbox_ceiling,
+        "developer_instructions": instructions,
+        "outcome_schema": V3_OUTCOME_SCHEMA,
+    }
+    encoded = json.dumps(definition, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return replace(native, developer_instructions=instructions, definition_digest=hashlib.sha256(encoded).hexdigest())
+
 
 def start_role_thread(server, workspace: Path, policy: RolePolicy, timeout: float,
                       *, runner_isolation_verified: bool = False) -> str:
@@ -468,19 +499,18 @@ class V3DynamicToolDispatcher:
             raise AppServerError("V3 dynamic tool binding mismatch")
         tool = params["tool"]
         arguments = params["arguments"]
-        if tool == "list_files" and set(arguments) <= {"path", "limit", "cursor"}:
-            result = self.reader.list_files(**arguments)
-        elif tool == "read_file" and set(arguments) <= {"path", "offset", "limit"} and "path" in arguments:
-            result = self.reader.read_file(**arguments)
-        elif tool == "search_text" and set(arguments) <= {"query", "path", "max_results", "max_bytes"} and "query" in arguments:
-            result = self.reader.search_text(**arguments)
-        else:
-            raise AppServerError("unsupported V3 dynamic tool request")
+        valid = (
+            tool == "list_files" and set(arguments) <= {"path", "limit", "cursor"}
+            or tool == "read_file" and set(arguments) <= {"path", "offset", "limit"} and "path" in arguments
+            or tool == "search_text" and set(arguments) <= {"query", "path", "max_results", "max_bytes"}
+            and "query" in arguments
+        )
+        if not valid or self.session.tool_evidence is None or self.session.evidence_binding is None:
+            raise AppServerError("unsupported tool or missing V3 tool evidence")
+        result = self._dispatch_tool(params, tool, arguments)
         content = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         if len(content.encode("utf-8")) > 32768:
             raise AppServerError("V3 dynamic tool result exceeds limit")
-        if self.session.tool_evidence is None or self.session.evidence_binding is None:
-            raise AppServerError("independent V3 tool evidence is unavailable")
         # Persist before returning success to app-server. A failed write means the
         # tool call is not acknowledged and cannot authorize a later result.
         self.session.tool_evidence.record(
@@ -488,6 +518,45 @@ class V3DynamicToolDispatcher:
             params["callId"], tool,
         )
         return {"contentItems": [{"type": "inputText", "text": content}], "success": True}
+
+
+    def _dispatch_tool(self, params, tool, arguments):
+        handlers = {
+            "list_files": self.reader.list_files,
+            "read_file": self.reader.read_file,
+            "search_text": self.reader.search_text,
+        }
+        return handlers[tool](**arguments)
+
+
+class V3WorkerToolDispatcher(V3DynamicToolDispatcher):
+    """Controller gateway for dynamic tools with no local reader or executor."""
+
+    def __init__(self, session, forward, *, authorize):
+        if not callable(forward) or not callable(authorize):
+            raise AppServerError("worker tool forwarding requires current authority")
+        super().__init__(session, None, authorize=authorize)
+        self.forward = forward
+
+    def _dispatch_tool(self, params, tool, arguments):
+        assignment_id, workspace_id, _profile_digest = self.session.evidence_binding
+        binding = {
+            "workspace_id": workspace_id,
+            "thread_id": params["threadId"], "turn_id": params["turnId"], "call_id": params["callId"],
+        }
+        operation_id = hashlib.sha256(
+            json.dumps([assignment_id, binding], sort_keys=True, separators=(",", ":")).encode(),
+        ).hexdigest()
+        receipt = self.forward(assignment_id, operation_id, {**binding, "tool": tool, "arguments": arguments})
+        expected = {**binding, "assignment_id": assignment_id, "tool": tool}
+        if (not isinstance(receipt, dict) or set(receipt) != expected.keys() | {"result"}
+                or any(receipt[key] != value for key, value in expected.items())
+                or not isinstance(receipt["result"], dict)
+                or receipt["result"].get("snapshot_id") != workspace_id):
+            raise AppServerError("worker tool receipt binding mismatch")
+        if not self.authorize():
+            raise AppServerError("V3 tool authority was lost before disclosure")
+        return receipt["result"]
 
 
 def _validate_schema_definition(schema: dict) -> None:

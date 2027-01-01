@@ -29,6 +29,30 @@ class QueueV3Tests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual((result[0].author_id, result[0].app_id), (4, 9))
 
+    def test_cutover_requires_matching_creation_identity_and_time(self):
+        body = '{"version":3,"kind":"assignments","command_id":"' + str(uuid4()) + '"}'
+        cutoff = "2027-01-01T10:00:00Z"
+        fresh = "2027-01-01T10:00:01Z"
+        issue = {"number": 12, "repository_url": self.client.base, "state": "open",
+                 "user": {"id": 4}, "performed_via_github_app": {"id": 9}, "node_id": "I_1",
+                 "title": "codex-dot-v3: command", "body": body}
+        original = {"id": "I_1", "title": issue["title"], "body": body,
+                    "lastEditedAt": None, "timelineItems": {"totalCount": 0}}
+        cases = [
+            (cutoff, cutoff, "pre_cutover"),
+            (fresh, cutoff, "unverified_issue_creation"),
+            (None, None, "unverified_issue_creation"),
+            (fresh, fresh, None),
+        ]
+        for rest, graphql, reason in cases:
+            with self.subTest(rest=rest, graphql=graphql):
+                self.client.open_issues.return_value = [{**issue, "created_at": rest}]
+                self.client.issue_original_content.return_value = {**original, "createdAt": graphql}
+                result, = V3Queue(self.client, self.config, cutover=cutoff).candidates()
+                self.assertEqual(result.reason, reason)
+                if reason is None:
+                    self.assertEqual((result.issue_node_id, result.issue_created_at), ("I_1", fresh))
+
     def test_disabled_queue_does_not_poll(self):
         self.config.v3 = V3Config()
         self.assertEqual(list(V3Queue(self.client, self.config).candidates()), [])

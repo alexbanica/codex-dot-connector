@@ -2,11 +2,12 @@ import tempfile
 import unittest
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
 from connector.adapters.store import Store, StoreError
-from connector.adapters.store_v3 import V3Store
+from connector.adapters.store_v3 import V3Store, WorkerOperationStore
 from connector.domain.v3 import Candidate, Command
 
 
@@ -78,6 +79,8 @@ class StoreV3Tests(unittest.TestCase):
         command = Command("assignments", str(uuid4()))
         self.v3.claim(Candidate(5, command=command), grant_id="g", grant_revision="r1")
         event = self.v3.emit_reply(5, command, "accepted", items=[])
+        for name in ("v3_issue_origins", "v3_worker_operations", "v3_ownership", "v3_worker_bindings"):
+            self.v3.db.execute(f"DROP TABLE {name}")
         self.v3.db.execute("DROP TABLE v3_questions")
         self.v3.db.execute("DROP TABLE v3_turns")
         self.v3.db.execute("DROP TABLE v3_sessions")
@@ -89,8 +92,99 @@ class StoreV3Tests(unittest.TestCase):
         self.v3.db.execute("UPDATE meta SET value='1/7' WHERE key='v3'")
         migrated = V3Store(self.store, 7)
         self.assertEqual(migrated.pending_events()[0]["event_id"], event)
-        self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "2/7")
+        self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "3/7")
         self.assertEqual(migrated.db.execute("SELECT COUNT(*) FROM v3_questions").fetchone()[0], 0)
+
+    def test_beta4_backup_migrates_without_mutating_the_original(self):
+        command = Command("assignments", str(uuid4()))
+        self.v3.claim(Candidate(5, command=command), grant_id="g", grant_revision="r1")
+        event = self.v3.emit_reply(5, command, "accepted", items=[])
+        for name in ("v3_issue_origins", "v3_worker_operations", "v3_ownership", "v3_worker_bindings"):
+            self.v3.db.execute(f"DROP TABLE {name}")
+        self.v3.db.execute("UPDATE meta SET value='2/7' WHERE key='v3'")
+        copy_path = self.path.with_name("copied.sqlite")
+        backup = sqlite3.connect(copy_path)
+        try:
+            self.v3.db.backup(backup)
+        finally:
+            backup.close()
+
+        copied_store = Store(copy_path)
+        try:
+            migrated = V3Store(copied_store, 7)
+            self.assertEqual(migrated.pending_events()[0]["event_id"], event)
+            self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "3/7")
+            self.assertEqual(migrated.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            copied_store.close()
+        self.assertEqual(self.v3.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "2/7")
+
+    def test_cutover_survives_reopen_and_never_reserves_historical_command_ids(self):
+        command = Command("assignments", str(uuid4()))
+        cutoff = "2027-01-01T10:00:00Z"
+        self.v3.install_cutover(cutoff)
+        historical = Candidate(5, command=command, issue_node_id="I_5", issue_created_at=cutoff)
+        self.assertFalse(self.v3.claim(historical, grant_id="g", grant_revision="1"))
+        self.assertIsNone(self.v3.command_issue(command.command_id))
+        self.v3 = V3Store(self.store, 7)
+        self.v3.install_cutover(cutoff)
+        with self.assertRaises(StoreError):
+            self.v3.install_cutover("2027-01-01T09:00:00Z")
+        fresh = "2027-01-01T10:00:01Z"
+        self.assertFalse(self.v3.claim(Candidate(6, command=command, issue_node_id="I_5",
+                                                 issue_created_at=fresh), grant_id="g", grant_revision="1"))
+        candidate = Candidate(7, command=command, issue_node_id="I_7", issue_created_at=fresh)
+        self.assertTrue(self.v3.claim(candidate, grant_id="g", grant_revision="1"))
+        self.assertEqual(self.v3.command_candidate(7), candidate)
+
+    def test_other_worker_cannot_bind_during_ambiguous_dispatch(self):
+        first, second = str(uuid4()), str(uuid4())
+        for issue, assignment in enumerate((first, second), 5):
+            command = Command("assignments", str(uuid4()))
+            self.v3.claim(Candidate(issue, command=command), grant_id="g", grant_revision="1")
+            self.v3.assignment(assignment_id=assignment, issue_number=issue, grant_id="g", grant_revision="1",
+                               repository_id="fixture", starting_commit="a" * 40, role="explorer")
+        self.v3.register_worker("worker-a", "volume-a", "first")
+        self.v3.register_worker("worker-b", "volume-b", "first")
+        self.assertEqual(self.v3.bind_worker(first, "worker-a", "first"), 1)
+        self.assertTrue(self.v3.reserve_intent(first, "session_create"))
+        self.v3.reconcile_intent(first, expected_intent="session_create", observed_state="uncertain")
+        self.v3 = V3Store(self.store, 7)
+        with self.assertRaises(StoreError):
+            self.v3.bind_worker(second, "worker-b", "first")
+        self.assertEqual(self.v3.bind_worker(first, "worker-a", "first"), 1)
+
+    def test_worker_binding_fences_stale_incarnation_and_retains_operation(self):
+        assignment_id, operation_id = str(uuid4()), str(uuid4())
+        command = Command("assignments", str(uuid4()))
+        self.v3.claim(Candidate(5, command=command), grant_id="g", grant_revision="r1")
+        self.v3.assignment(assignment_id=assignment_id, issue_number=5, grant_id="g", grant_revision="r1",
+                           repository_id="fixture", starting_commit="a" * 40, role="reviewer")
+        self.v3.register_worker("worker-a", "volume-a", "first")
+        self.v3.register_worker("worker-b", "volume-b", "first")
+        generation = self.v3.bind_worker(assignment_id, "worker-a", "first")
+        original = (assignment_id, "worker-a", "first", generation, operation_id)
+        self.assertEqual(self.v3.reserve_worker_operation(*original, "a" * 64), (True, None))
+        self.assertEqual(self.v3.reserve_worker_operation(*original, "a" * 64), (False, None))
+        with self.assertRaises(StoreError):
+            self.v3.bind_worker(assignment_id, "worker-b", "first")
+        with self.assertRaises(StoreError):
+            self.v3.register_worker("worker-a", "volume-b", "second")
+        self.v3 = V3Store(self.store, 7)
+        self.v3.register_worker("worker-a", "volume-a", "second")
+        with self.assertRaises(StoreError):
+            self.v3.record_worker_response(*original, '{}')
+        recovered = (assignment_id, "worker-a", "second", generation, operation_id)
+        self.assertEqual(self.v3.reserve_worker_operation(*recovered, "a" * 64), (False, None))
+        stale_generation = (assignment_id, "worker-a", "second", generation + 1, operation_id)
+        with self.assertRaises(StoreError):
+            self.v3.record_worker_response(*stale_generation, '{}')
+        self.v3.record_worker_response(*recovered, '{}')
+        self.assertEqual(self.v3.reserve_worker_operation(*recovered, "a" * 64), (False, '{}'))
+        with self.assertRaises(StoreError):
+            self.v3.reserve_worker_operation(*recovered, "b" * 64)
+        with self.assertRaises(StoreError):
+            self.v3.record_worker_response(*recovered, '{"different":true}')
 
     def test_command_candidate_and_operation_identity_survive_dispatch_ack(self):
         assignment_id, session_id = str(uuid4()), str(uuid4())
@@ -166,3 +260,26 @@ class StoreV3Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkerOperationStoreTests(unittest.TestCase):
+    def test_worker_replacement_retains_uncertain_and_completed_operations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            operation = ("operation-1", "assignment-1", 1, "a" * 64)
+            with WorkerOperationStore(state) as journal:
+                store_id = journal.store_id
+                self.assertEqual(journal.status(*operation), ("absent", None))
+                self.assertEqual(journal.reserve(*operation), ("reserved", None))
+                with self.assertRaises(StoreError), WorkerOperationStore(state):
+                    self.fail("session store allowed concurrent owners")
+
+            with WorkerOperationStore(state) as journal:
+                self.assertEqual(journal.store_id, store_id)
+                self.assertEqual(journal.reserve(*operation), ("uncertain", None))
+                journal.finish(*operation, '{"turn_id":"turn-1"}')
+
+            with WorkerOperationStore(state) as journal:
+                self.assertEqual(journal.reserve(*operation), ("completed", '{"turn_id":"turn-1"}'))
+                with self.assertRaises(StoreError):
+                    journal.reserve("operation-1", "assignment-1", 2, "a" * 64)

@@ -51,7 +51,9 @@ def initialize(config: ControllerConfig) -> None:
             store.bind_configuration(config)
             if project_services:
                 from .adapters.store_v3 import V3Store
-                V3Store(store, config.repository_id)
+                project_store = V3Store(store, config.repository_id)
+                if config.v3.queue_cutover is not None:
+                    project_store.install_cutover(config.v3.queue_cutover)
         finally:
             store.close()
 
@@ -77,7 +79,12 @@ def run(config: ControllerConfig, token: str, stop_event: threading.Event, *, cu
                 from .adapters.store_v3 import V3Store
                 from .application.orchestration_v3 import ProjectLifecycle
 
-                project_queue = V3Queue(client, config)
+                project_store = V3Store(store, config.repository_id)
+                if config.v3.queue_cutover is not None:
+                    project_store.install_cutover(config.v3.queue_cutover)
+                if project_store.cutover() != config.v3.queue_cutover:
+                    raise ProjectExecutionUnavailable("V3 queue cutover differs from durable state")
+                project_queue = V3Queue(client, config, cutover=project_store.cutover())
                 project_queue.verify_reporter()
 
                 def current_project():
@@ -87,10 +94,12 @@ def run(config: ControllerConfig, token: str, stop_event: threading.Event, *, cu
                     if (value.repository_id, value.owner, value.repository, value.reporter_user_id) != (
                             config.repository_id, config.owner, config.repository, config.reporter_user_id):
                         raise ProjectExecutionUnavailable("V3 queue binding changed")
+                    if value.v3.queue_cutover != project_store.cutover():
+                        raise ProjectExecutionUnavailable("V3 queue cutover differs from durable state")
                     return value.v3
 
                 project = ProjectLifecycle(
-                    V3Store(store, config.repository_id), project_queue,
+                    project_store, project_queue,
                     *project_services, current_project, stop_event,
                 )
             next_poll = 0.0
