@@ -3,7 +3,6 @@ x-runtime: &runtime
   build:
     context: ..
     dockerfile: docker/Dockerfile
-  init: true
   read_only: true
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
@@ -11,12 +10,22 @@ x-runtime: &runtime
   tmpfs:
     - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
 
+x-worker-registration: &worker-registration
+  CONNECTOR_WORKER_ID: "${CONNECTOR_WORKER_ID-worker}"
+  CONNECTOR_WORKER_TRANSPORT: unix
+  CONNECTOR_WORKER_SOCKET: /run/codex-dot-native/tools.sock
+
 services:
   controller:
     <<: *runtime
+    # Deliver SIGTERM directly after the controller drops to UID 12001.
+    # A root init without CAP_KILL cannot forward it across the UID change.
     user: "0:0"
     cap_add: [NET_ADMIN, SETUID, SETGID]
     command: [python, -m, connector, run]
+    environment:
+      <<: *worker-registration
+      CONNECTOR_PEER_UID: "12004"
     mem_limit: 2g
     pids_limit: 128
     cpus: 2.0
@@ -49,8 +58,12 @@ services:
 
   worker:
     <<: *runtime
+    init: true
     user: "12004:12000"
     command: [python, -m, connector.worker]
+    environment:
+      <<: *worker-registration
+      CONNECTOR_PEER_UID: "12001"
     mem_limit: 6g
     pids_limit: 64
     cpus: 2.0

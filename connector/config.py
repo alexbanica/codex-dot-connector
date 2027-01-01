@@ -8,7 +8,29 @@ from pathlib import Path
 
 from .adapters.protocol_v3 import UUID_RE
 from .adapters.repositories_v3 import RepositoryRegistration
+from .application.worker_transport import valid_worker_id
 from .domain.v3 import issue_creation_time
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerSettings:
+    worker_id: str
+    transport: str
+    socket_path: Path
+    peer_uid: int
+
+
+def load_worker_settings(environ, *, service: str) -> WorkerSettings:
+    """Load the explicit Unix profile used by a native service."""
+    expected_uid = {"controller": "12004", "worker": "12001"}.get(service)
+    worker_id = environ.get("CONNECTOR_WORKER_ID")
+    transport = environ.get("CONNECTOR_WORKER_TRANSPORT")
+    socket_path = environ.get("CONNECTOR_WORKER_SOCKET")
+    peer_uid = environ.get("CONNECTOR_PEER_UID")
+    if (expected_uid is None or not valid_worker_id(worker_id) or transport != "unix"
+            or socket_path != "/run/codex-dot-native/tools.sock" or peer_uid != expected_uid):
+        raise ValueError("invalid_config")
+    return WorkerSettings(worker_id, transport, Path(socket_path), int(peer_uid))
 
 
 @dataclass(frozen=True)

@@ -194,6 +194,8 @@ class StoreV3Tests(unittest.TestCase):
             self.v3.bind_worker(assignment_id, "worker-b", "first")
         with self.assertRaises(StoreError):
             self.v3.register_worker("worker-a", "volume-b", "second")
+        with self.assertRaises(StoreError):
+            self.v3.register_worker("alias", "volume-a", "second")
         self.v3 = V3Store(self.store, 7)
         self.v3.register_worker("worker-a", "volume-a", "second")
         with self.assertRaises(StoreError):

@@ -222,3 +222,95 @@ class WorkerToolForwardingTests(unittest.TestCase):
         self.assertTrue(ControllerProjectRuntime._citation_supported(receipt, [
             page(0, first, True), page(len(first), "line 3\n", False), page(0, "line 1\n", True),
         ]))
+
+
+class RegisteredRuntimeTests(unittest.TestCase):
+    def test_replacement_requires_exact_snapshot_and_new_acknowledgement(self):
+        import hashlib
+        from unittest.mock import Mock
+        from connector.application.worker_transport import WorkerRegistration, WorkerTransport
+        from connector.worker_v3 import ControllerProjectRuntime
+
+        transport = Mock(spec=WorkerTransport)
+        assignment, revision = "assignment", "a" * 40
+        workspace = hashlib.sha256(f"{assignment}\0fixture\0{revision}".encode()).hexdigest()
+        first = WorkerRegistration("custom-worker", "b" * 64, "first")
+        replacement = WorkerRegistration(first.worker_id, first.store_id, "second")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / workspace
+            path.mkdir(mode=0o550)
+            (root / f"{workspace}.commit").write_text(revision)
+            runtime = ControllerProjectRuntime(
+                app=Mock(), transport=transport, ledger=Mock(), fetcher=Mock(),
+                workflow_home=root, snapshot_root=root, allowed_roles={"explorer": "c" * 64},
+                grants={assignment: ("fixture", revision)}, authorize=lambda *_: True,
+                output_limit_bytes=32768, evidence_root=root / "evidence",
+            )
+            def prepare():
+                runtime.prepare_execution(assignment, workspace, "explorer")
+
+            transport.ready_worker.return_value = None
+            with self.assertRaises(AppServerError):
+                prepare()
+            transport.transfer_snapshot.assert_not_called()
+            transport.ready_worker.return_value = first
+            prepare()
+            prepare()
+            transport.transfer_snapshot.assert_called_once()
+            snapshot = transport.transfer_snapshot.call_args.args[1]
+            transport.transfer_snapshot.assert_called_with(first, snapshot, role="explorer")
+            transport.ready_worker.return_value = replacement
+            transport.transfer_snapshot.side_effect = OSError("connection lost")
+            with self.assertRaises(OSError):
+                prepare()
+            transport.transfer_snapshot.side_effect = None
+            prepare()
+            transport.transfer_snapshot.assert_called_with(replacement, snapshot, role="explorer")
+            self.assertEqual(transport.transfer_snapshot.call_count, 3)
+            runtime.fetcher.prepare.assert_not_called()
+
+
+    def test_replacement_during_provider_preflight_dispatches_once(self):
+        import hashlib
+        from unittest.mock import Mock
+        from connector.application.worker_transport import WorkerRegistration, WorkerTransport
+        from connector.worker_v3 import ControllerProjectRuntime
+
+        transport = Mock(spec=WorkerTransport)
+        assignment, revision = "assignment", "a" * 40
+        workspace = hashlib.sha256(f"{assignment}\0fixture\0{revision}".encode()).hexdigest()
+        first = WorkerRegistration("worker", "b" * 64, "first")
+        replacement = WorkerRegistration(first.worker_id, first.store_id, "second")
+        transport.ready_worker.return_value = first
+
+        def replace_worker(_timeout):
+            transport.ready_worker.return_value = replacement
+            return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / workspace).mkdir(mode=0o550)
+            (root / f"{workspace}.commit").write_text(revision)
+            runtime = ControllerProjectRuntime(
+                app=Mock(), transport=transport, ledger=Mock(), fetcher=Mock(),
+                workflow_home=root, snapshot_root=root, allowed_roles={"explorer": "c" * 64},
+                grants={assignment: ("fixture", revision)}, authorize=lambda *_: True,
+                output_limit_bytes=32768, evidence_root=root / "evidence",
+            )
+            runtime.ledger.assignment_record.return_value = {
+                "workspace_id": workspace, "repository_id": "fixture", "starting_commit": revision,
+            }
+            session = Mock()
+            session.start_turn.return_value = "turn"
+            runtime._sessions[(assignment, workspace, "explorer")] = (session, Mock(), "thread", "c" * 64)
+            runtime.prepare_execution(assignment, workspace, "explorer")
+            runtime.app.ready.side_effect = replace_worker
+            result = runtime.request(assignment, workspace, "turn_start", {
+                "role": "explorer", "thread_id": "thread", "instruction": "inspect", "dispatch_id": "dispatch",
+            })
+            self.assertEqual(result["turn_id"], "turn")
+            session.start_turn.assert_called_once()
+            transfers = transport.transfer_snapshot.call_args_list
+            self.assertEqual([call.args[0] for call in transfers], [first, replacement])
+            self.assertEqual(transfers[0].args[1], transfers[1].args[1])

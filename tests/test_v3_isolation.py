@@ -186,7 +186,10 @@ class WorkerFrameTests(unittest.TestCase):
 
                                     serve_worker_connection(peer, stream, worker_id=worker_id,
                                                             incarnation_id="incarnation-1", journal=journal,
-                                                            readiness={"ready": True}, invoke=invoke,
+                                                            readiness={"ready": True, "process_limit": 64,
+                                                                       "cpu_quota_millis": 2000,
+                                                                       "memory_limit_bytes": 6 * 1024**3},
+                                                            invoke=invoke,
                                                             controller_uid=os.geteuid(),
                                                             accept_snapshot=tool_worker.accept_snapshot)
                     finally:
@@ -210,13 +213,9 @@ class WorkerFrameTests(unittest.TestCase):
                                 "arguments": {"path": "document.txt", "limit": 16},
                             }
 
-                            def readiness(evidence):
-                                return evidence.get("ready") is True
-
-                            connection.transfer_snapshot(snapshot, role="explorer", worker_ready=readiness)
+                            connection.transfer_snapshot(snapshot, role="explorer")
                             for _ in range(2):
-                                response = connection.request(assignment_id, operation, payload,
-                                                              worker_ready=readiness)
+                                response = connection.request(assignment_id, operation, payload)
                                 self.assertEqual(response["assignment_id"], assignment_id)
                                 self.assertEqual(response["call_id"], "call1")
                                 self.assertEqual(response["result"]["content"], "fixture content\n")
@@ -314,6 +313,85 @@ class ConfinedReaderTests(unittest.TestCase):
 
 
 class WorkerEndpointTests(unittest.TestCase):
+    def test_registration_rejects_wrong_peer_and_claimed_identity(self):
+        import io
+        from unittest.mock import Mock, patch
+
+        ledger = Mock()
+        frame = {"version": WORKER_PROTOCOL_VERSION, "kind": "register", "worker_id": "other",
+                 "incarnation_id": "instance", "payload": {"store_id": "a" * 64}}
+        with patch("connector.adapters.ipc_v3._peer_uid", return_value=101):
+            with self.assertRaises(V3IPCError):
+                ControllerWorkerConnection(Mock(), io.BytesIO(), {102: "worker"}, ledger)
+            with self.assertRaises(V3IPCError):
+                ControllerWorkerConnection(Mock(), io.BytesIO(encode_worker_frame(frame)), {101: "worker"}, ledger)
+            wrong_first = {**frame, "kind": "ready", "worker_id": "worker"}
+            with self.assertRaisesRegex(V3IPCError, "must register"):
+                ControllerWorkerConnection(Mock(), io.BytesIO(encode_worker_frame(wrong_first) * 2),
+                                           {101: "worker"}, ledger)
+            register = {**frame, "worker_id": "worker"}
+            unready = {**register, "kind": "ready", "payload": {"ready": False}}
+            with self.assertRaisesRegex(V3IPCError, "readiness"):
+                ControllerWorkerConnection(Mock(), io.BytesIO(encode_worker_frame(register) + encode_worker_frame(unready)),
+                                           {101: "worker"}, ledger)
+        ledger.register_worker.assert_not_called()
+
+    def test_worker_rejects_wrong_controller_before_registration(self):
+        from unittest.mock import Mock, patch
+
+        peer = Mock()
+        with patch("connector.adapters.ipc_v3._peer_uid", return_value=101), self.assertRaises(V3IPCError):
+            serve_worker_connection(peer, Mock(), worker_id="worker", incarnation_id="first",
+                                    journal=Mock(), readiness={}, invoke=Mock(), controller_uid=102)
+        peer.sendall.assert_not_called()
+
+    def test_modified_snapshot_bytes_never_reach_the_reader(self):
+        import io
+        import tempfile
+        from connector.adapters.ipc_v3 import _SnapshotReader
+        from connector.adapters.repositories_v3 import (
+            RepositoryError, WorkspaceSnapshot, snapshot_content_digest, write_snapshot_archive,
+        )
+        from connector.worker_v3 import TypedToolWorker
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "source"
+            path.mkdir()
+            (path / "file").write_bytes(b"original")
+            (path / "file").chmod(0o440)
+            path.chmod(0o550)
+            try:
+                revision = "a" * 40
+                workspace = hashlib.sha256(f"assignment\0repo\0{revision}".encode()).hexdigest()
+                digest = snapshot_content_digest(path)
+                snapshot = WorkspaceSnapshot(workspace, path, revision, "repo", "read", "assignment", digest)
+                archive = io.BytesIO()
+                write_snapshot_archive(snapshot, archive)
+                altered = archive.getvalue().replace(b"original", b"modified")
+                self.assertNotEqual(altered, archive.getvalue())
+                worker = TypedToolWorker(root / "snapshots")
+                with self.assertRaises(RepositoryError):
+                    worker.accept_snapshot("assignment", {
+                        "repository_id": "repo", "revision": revision, "role": "explorer",
+                        "workspace_id": workspace, "content_sha256": digest,
+                    }, _SnapshotReader(io.BytesIO(altered), len(altered)))
+                self.assertIsNone(worker.reader)
+                self.assertFalse((worker.snapshot_root / workspace).exists())
+            finally:
+                path.chmod(0o750)
+
+    def test_snapshot_stream_rejects_oversize_and_truncation(self):
+        import io
+        from connector.adapters.ipc_v3 import _SnapshotReader
+        from connector.adapters.repositories_v3 import MAX_SNAPSHOT_BYTES
+
+        with self.assertRaises(V3IPCError):
+            _SnapshotReader(io.BytesIO(), MAX_SNAPSHOT_BYTES + 1)
+        reader = _SnapshotReader(io.BytesIO(b"short"), 6)
+        with self.assertRaises(V3IPCError):
+            reader.read(6)
+
     def test_recovers_owned_stale_socket_but_leaves_conflicting_file(self):
         import os
         import socket
@@ -324,13 +402,53 @@ class WorkerEndpointTests(unittest.TestCase):
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
                 stale.bind(str(path))
             with WorkerEndpoint(path, None, {os.geteuid() + 1: "worker"}, request_timeout=1) as endpoint:
-                self.assertIsNone(endpoint.connected_worker())
+                self.assertIsNone(endpoint.ready_worker())
             self.assertFalse(path.exists())
             path.write_text("unrelated")
             with self.assertRaises(V3IPCError), WorkerEndpoint(
                     path, None, {os.geteuid() + 1: "worker"}, request_timeout=1):
                 self.fail("endpoint replaced an unrelated file")
             self.assertEqual(path.read_text(), "unrelated")
+
+    def test_registration_mismatch_and_absent_peer_are_rejected(self):
+        import os
+        import tempfile
+        from unittest.mock import Mock
+        from connector.application.worker_transport import WorkerRegistration
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "worker.sock"
+            registration = WorkerRegistration("worker", "a" * 64, "incarnation")
+            endpoint = WorkerEndpoint(path, None, {os.geteuid() + 1: "worker"}, request_timeout=1)
+            endpoint._listener = Mock()
+            endpoint._listener.accept.side_effect = BlockingIOError
+            self.assertIsNone(endpoint.ready_worker())
+            with self.assertRaises(V3IPCError):
+                endpoint.transfer_snapshot(registration, Mock(), role="explorer")
+            with self.assertRaises(V3IPCError):
+                endpoint.forward_tool(registration, "assignment", "operation", {})
+
+    def test_stale_registration_does_not_dispatch_or_accept(self):
+        import os
+        import socket
+        import tempfile
+        from unittest.mock import Mock
+        from connector.application.worker_transport import WorkerRegistration
+
+        left, right = socket.socketpair()
+        with tempfile.TemporaryDirectory() as directory, left, right:
+            registration = WorkerRegistration("worker", "a" * 64, "old")
+            current = WorkerRegistration("worker", "a" * 64, "new")
+            endpoint = WorkerEndpoint(Path(directory) / "worker.sock", None,
+                                      {os.geteuid() + 1: "worker"}, request_timeout=1)
+            endpoint._connection = left
+            endpoint._channel = Mock(registration=current)
+            with self.assertRaises(V3IPCError):
+                endpoint.transfer_snapshot(registration, Mock(), role="explorer")
+            with self.assertRaises(V3IPCError):
+                endpoint.forward_tool(registration, "assignment", "operation", {})
+            endpoint._channel.transfer_snapshot.assert_not_called()
+            endpoint._channel.request.assert_not_called()
 
     def test_worker_network_filter_keeps_unix_ipc(self):
         import subprocess

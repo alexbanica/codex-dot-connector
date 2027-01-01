@@ -83,7 +83,7 @@ docker compose -f docker/compose.yaml stop controller
 docker compose -f docker/compose.yaml stop worker
 ```
 
-## Local beta5 validation evidence
+## Historical local beta5 validation evidence
 
 The recorded local run passed 122 tests under Python 3.13 and
 `python3.13 -m compileall -q connector tests`. It used a network-disabled
@@ -114,7 +114,7 @@ worker socket. The worker had no readable credentials and used loopback-only
 networking. The controller restart check covered a completed assignment. Exact
 provider resume and interruption of an in-flight turn remain unverified.
 
-## Final candidate local acceptance
+## Historical final-candidate local acceptance
 
 The final correction batch passed 125 tests on Python 3.13 and compiled
 `connector` and `tests`. Independent code and contract reviews checked the
@@ -142,7 +142,7 @@ The provider monitor measures its persistent directory and stops inference
 when the configured budget is exceeded. This is separate from backing volume
 quota and live platform enforcement.
 
-## Native ARM64 and live Swarm acceptance
+## Historical native ARM64 and live Swarm acceptance status
 
 Local amd64 validation does not complete deployment acceptance. Before a live
 beta5 cutover, record the native ARM64 image digest and matching registry
@@ -203,7 +203,113 @@ staged inventory and effective digest. A resumed session needs the original
 effective role binding as well as the same durable thread and turn. Hold a
 session whose prior effective role cannot be established.
 
-### Final local fixture evidence
+## Beta5 A3 live gates and procedure
+
+This operator handoff supports downstream preparation under
+`SPEC-skynet-v3-beta5-A1`. Keep activation paused until the corrected
+immutable candidate, image provenance and enforcement checks are verified.
+Deployment, live queue or provider access, and Pi changes require separate
+authorization. Preserve rollback inputs and pause admission when a gate fails.
+
+### Registration and service profile
+
+Set these non-secret values explicitly on both normal entry points.
+
+| Setting | Controller | Worker |
+| --- | --- | --- |
+| `CONNECTOR_WORKER_ID` | `worker` for retained state | same value |
+| `CONNECTOR_WORKER_TRANSPORT` | `unix` | `unix` |
+| `CONNECTOR_WORKER_SOCKET` | `/run/codex-dot-native/tools.sock` | same path |
+| `CONNECTOR_PEER_UID` | `12004` | `12001` |
+
+Compose supplies `worker` when `CONNECTOR_WORKER_ID` is unset. Preserve that
+ID for existing beta5 bindings. For a fresh journal and ledger, both sides
+can use another ID matching `[A-Za-z0-9_-]{1,128}`. Each process checks the
+other process's UID with `SO_PEERCRED`. Registration verifies the logical ID,
+private journal store ID and process incarnation. Keep the journal at `/var/lib/connector-tools`,
+exclusive to the worker. Keep controller provider and session state separate.
+Only the controller receives the GitHub token and repository credentials. The
+worker receives no queue, repository or provider credentials, provider state,
+controller configuration or Git checkout. It receives a verified snapshot.
+
+Place one controller and one worker on the same designated Pi and use the
+same candidate image by verified digest for both. Preserve hard memory limits
+of 2 GiB and 6 GiB respectively, 2 CPUs per service, 128 controller and 64
+worker PIDs, 512 MiB controller repository scratch, and aggregate peak overlap
+within 8 GiB. Measure peaks during startup, active assignment, replacement and
+reconciliation. Rendered service settings do not prove effective limits. Keep
+the worker's OS socket denial and isolation guard.
+
+The controller starts inference under UID 12005 during bounded setup, then
+drops the controller process to UID 12001. Send SIGTERM directly to the controller at
+PID 1. The Compose profile has no root init because a root init without
+`CAP_KILL` cannot forward the signal across the UID change. Verify shutdown
+and recovery against the saved session and worker receipts.
+
+### Deferred live verification
+
+The Docker CLI 29.10.2 `docker stack config` 3.8 renderer rejected both
+`deploy.resources.limits.pids` and service-level `pids_limit`. The service CLI
+exposes `--limit-pids`. Verify how the deployment sets both limits in the
+effective service spec. The renderer retained `network_mode: none`, which
+does not establish the task network namespace. The Linux Swarm allocator
+lists bridge and host as predefined networks. Neither an empty attachment
+list nor an internal overlay proves the worker will see only `lo`.
+Do not submit or activate a Swarm service, weaken the worker guard,
+add privileges, change daemon-wide policy or substitute an unapproved network
+or transport profile. These compatibility gates failed locally and block
+release until a supported effective profile is established.
+
+For the separately authorized native ARM64 Compose and Swarm checks, capture
+the same evidence before replacement and after each service reconciles.
+
+1. Match the source revision, build metadata, ARM64 manifest digest and
+   deployed configuration. Compare service and task specs with running
+   containers, placement, process tree, PID 1, UIDs, GIDs and capabilities.
+   Check mount ownership, modes and read-only flags. Use inert canaries to
+   verify credential separation and the allowlisted inference path.
+2. Inspect the worker network namespace, interfaces and routes. Require only
+   loopback, no external route and effective denial of Internet socket
+   creation in the worker process tree. Verify the confined reader has no
+   access to credentials, other snapshots or controller files.
+3. Record `memory.max`, `memory.current`, `memory.peak`, `cpu.max` and
+   `pids.max` in each task cgroup. Check scratch capacity and include
+   provisioning, subprocesses and any replacement overlap in the 8 GiB
+   ceiling. Stop the previous task before starting its replacement.
+4. Use one authorized, pinned read-only assignment. Replace the worker and
+   then the controller while a question is pending. Confirm a fresh worker
+   incarnation with the same logical ID, journal store ID and generation.
+   Reply in the original session, verify the cited file and exact receipts,
+   exercise interruption of the owned turn and exclude replay or duplicate
+   publication. Check historical cutoff and rejection of unauthorized work.
+5. Check degraded readiness during worker loss. When heartbeats stop, verify
+   consumers report unavailability after `expires_at`, set to the timestamp
+   plus the greater of 15 seconds and three poll intervals. Keep admission
+   closed on any missing or ambiguous observation. Preserve the workflow
+   pins and rollback inventory above.
+
+### Current corrected local evidence
+
+Final local QA passed 139 checks under Python 3.13, including the pinned
+workflow case. `compileall` and `git diff --check` passed. Offline Compose
+configuration rendered, and the Docker CLI 29.10.2 stack 3.8 renderer rejected
+both PID-limit fields described above. The corrected amd64 image ID was
+`sha256:2debdba8b3d047ced17072d7e16fccfb0be3396e38d438a66e7784163c22c5db`. All
+34 Python files matched the reviewed connector source. The isolated fixture
+used `fixture-A3` and Git commit `4f6b8e3d71d67a9b0891923462c2050f70f0eb74`.
+Both services were replaced while a question was pending. A fresh worker
+incarnation retained the journal and generation 1. The reply used the same
+thread, cited `README.md:1` and produced one tool receipt. The controller
+interrupted the third turn during a worker outage. Readiness recovered from
+degraded to idle. The heartbeat advertised a 15-second lifetime. The queue
+recorded 13 unique publications across restart and retained the historical
+issue as `pre_cutover`. Both services exited cleanly.
+
+The fixture verified 2/6 GiB memory, 2 CPUs each, 128/64 PIDs, 512 MiB
+controller scratch and credential separation. Native ARM64, Swarm, real
+provider and queue acceptance remain pending.
+
+### Historical final local fixture evidence
 
 Python 3.13 ran 126 tests and the compile check passed. The disposable Compose
 run used the normal controller and worker entry points on amd64 image

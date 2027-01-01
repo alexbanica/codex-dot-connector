@@ -7,7 +7,7 @@ import time
 
 from .adapters.github import GitHubClient, GitHubError
 from .adapters.store import ControllerLock, Store
-from .config import ControllerConfig
+from .config import ControllerConfig, load_worker_settings
 
 _DB_NAME = "connector.sqlite3"
 
@@ -99,12 +99,13 @@ def run_native(config, token, stop_event, *, current_config):
     from .adapters.workflow_v3 import verify_inventory
     from .worker_v3 import ControllerProjectRuntime
 
+    settings = load_worker_settings(os.environ, service="controller")
     profile = config.v3
     if (not profile.enabled or profile.queue_cutover is None
             or not profile.inference_provider_hosts or os.geteuid() != 0
             or cgroup_ceilings()["memory_limit_bytes"] > 2048 * MIB):
         raise ProjectExecutionUnavailable("native V3 controller prerequisites are unavailable")
-    controller_uid, worker_uid, inference_uid, group = 12001, 12004, 12005, 12000
+    controller_uid, inference_uid, group = 12001, 12005, 12000
     workspace = Path("/var/lib/connector-native-inference/cwd")
     inference_home = Path("/var/lib/codex-v3")
     port = 19991
@@ -139,12 +140,10 @@ def run_native(config, token, stop_event, *, current_config):
                     def authorize(assignment, role_name):
                         return native_assignment_authorized(state_path, config, current_config(), assignment, role_name)
 
-                    with WorkerEndpoint(
-                        Path("/run/codex-dot-native/tools.sock"), ledger, {worker_uid: "worker"},
-                        request_timeout=config.request_timeout,
-                    ) as endpoint:
+                    with WorkerEndpoint.from_settings(settings, ledger, request_timeout=config.request_timeout) as transport:
                         runtime = ControllerProjectRuntime(
-                            app=app, endpoint=endpoint, fetcher=fetcher, workflow_home=workflow, snapshot_root=root / "snapshots",
+                            app=app, transport=transport, ledger=ledger, fetcher=fetcher,
+                            workflow_home=workflow, snapshot_root=root / "snapshots",
                             evidence_root=config.state_dir / "tool-evidence", profile_digest=profile.workflow_bundle_sha256,
                             workflow_revision=profile.workflow_revision, allowed_roles={"explorer": role.definition_digest},
                             grants={grant.assignment_id: (grant.repository_id, grant.starting_commit)
