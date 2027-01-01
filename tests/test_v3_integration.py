@@ -413,7 +413,8 @@ class ProjectQueueLifecycleTests(unittest.TestCase):
                     endpoint._reader = reader
                     endpoint._channel = ControllerWorkerConnection(left, reader, {os.geteuid(): "worker"}, self.ledger)
                     runtime = ControllerProjectRuntime(
-                        app=app, endpoint=endpoint, fetcher=fetcher, workflow_home=workflow, snapshot_root=broker_root / "snapshots",
+                        app=app, transport=endpoint, ledger=self.ledger, fetcher=fetcher,
+                        workflow_home=workflow, snapshot_root=broker_root / "snapshots",
                         evidence_root=root / "evidence", profile_digest="b" * 64,
                         allowed_roles={"explorer": policy.definition_digest},
                         grants={self.assignment_id: ("fixture", revision)}, authorize=lambda *_: True,

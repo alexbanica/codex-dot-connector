@@ -5,13 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import socket
 import stat
 import subprocess
 import tempfile
 import threading
 from pathlib import Path
 
+from .application.worker_transport import WorkerTransport, valid_worker_id
 from .adapters.app_server import AppServerError
 from .adapters.app_server_v3 import (
     V3RoleSession,
@@ -19,7 +19,7 @@ from .adapters.app_server_v3 import (
     load_beta5_explorer_policy,
 )
 from .adapters.repositories_v3 import (
-    MAX_SNAPSHOT_BYTES, RepositoryError, WorkspaceSnapshot, install_transferred_snapshot, snapshot_content_digest,
+    MAX_SNAPSHOT_BYTES, WorkspaceSnapshot, install_transferred_snapshot, snapshot_content_digest,
 )
 from .adapters.runner_v3 import ConfinedSnapshotReader, restrict_worker_network
 from .adapters.limits_v3 import (
@@ -175,13 +175,12 @@ class ProjectWorker:
                 or data["operation"] not in _ALLOWED_OPERATIONS
                 or not isinstance(data["payload"], dict)):
             raise ValueError("invalid project-worker request")
-        if not self._operation_ready(data["operation"]):
-            raise AppServerError("project operation prerequisites are unavailable")
         assignment = data["assignment_id"]
         workspace_id = data["workspace_id"]
-        workspace = self._workspace(assignment, workspace_id)
         operation = data["operation"]
         payload = data["payload"]
+        self._prepare_operation(assignment, workspace_id, operation, payload.get("role"))
+        workspace = self._workspace(assignment, workspace_id)
         if operation in {"thread_start", "turn_start"} and not self._authorized(assignment, payload.get("role")):
             raise AppServerError("project grant is unavailable")
         key = (assignment, workspace_id, payload.get("role"))
@@ -335,7 +334,7 @@ class ProjectWorker:
         )
         dispatcher, reader = self._open_dispatcher(session, assignment_id, role, workspace, workspace_id)
         try:
-            persisted_digest = self.endpoint.ledger.session_role_digest(assignment_id, thread_id)
+            persisted_digest = self.ledger.session_role_digest(assignment_id, thread_id)
             session.resume(thread_id, turn_id, persisted_digest, 30,
                            output_schema=V3_OUTCOME_SCHEMA)
         except BaseException:
@@ -399,9 +398,7 @@ class TypedToolWorker:
                 or self.snapshot.assignment_id != assignment_id
                 or self.snapshot.workspace_id != request["workspace_id"]):
             raise ValueError("worker tool assignment binding mismatch")
-        from .adapters.ipc_v3 import _valid_worker_id
-
-        if any(not _valid_worker_id(request[key]) for key in ("thread_id", "turn_id", "call_id")):
+        if any(not valid_worker_id(request[key]) for key in ("thread_id", "turn_id", "call_id")):
             raise ValueError("invalid native tool identifiers")
         handlers = {
             "list_files": self.reader.list_files,
@@ -421,15 +418,14 @@ class TypedToolWorker:
         }
 
 
-def run_tool_worker(*, socket_path, worker_id, controller_uid, state_dir, stop):
+def run_tool_worker(*, settings, state_dir, stop):
     """Reconnect local IPC without replacing the private worker journal."""
     from uuid import uuid4
 
-    from .adapters.ipc_v3 import V3IPCError, serve_worker_connection
-    from .adapters.store import StoreError
+    from .adapters.ipc_v3 import run_worker_connection_loop
     from .adapters.store_v3 import WorkerOperationStore
 
-    if controller_uid <= 0 or os.geteuid() in (0, controller_uid):
+    if os.geteuid() != 12004 or settings.peer_uid != 12001:
         raise RuntimeError("worker and controller identities must be distinct and unprivileged")
     if _worker_isolation() is not True:
         raise RuntimeError("worker network and privilege isolation is unverified")
@@ -444,23 +440,13 @@ def run_tool_worker(*, socket_path, worker_id, controller_uid, state_dir, stop):
             or metadata.st_mode & 0o077):
         raise RuntimeError("worker state directory is not private")
     worker = TypedToolWorker(state_dir / "snapshots")
-    incarnation_id = uuid4().hex
     try:
         with WorkerOperationStore(state_dir) as journal:
-            while not stop.is_set():
-                try:
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                        connection.settimeout(30)
-                        connection.connect(str(socket_path))
-                        with connection.makefile("rb") as reader:
-                            serve_worker_connection(
-                                connection, reader, worker_id=worker_id, incarnation_id=incarnation_id,
-                                journal=journal, readiness={"ready": True, **limits},
-                                invoke=worker.invoke, controller_uid=controller_uid,
-                                accept_snapshot=worker.accept_snapshot,
-                            )
-                except (OSError, V3IPCError, RepositoryError, StoreError, ValueError):
-                    stop.wait(1)
+            run_worker_connection_loop(
+                settings=settings, incarnation_id=uuid4().hex, journal=journal,
+                readiness={"ready": True, **limits}, invoke=worker.invoke,
+                accept_snapshot=worker.accept_snapshot, stop=stop,
+            )
     finally:
         worker.close()
 
@@ -483,27 +469,23 @@ def _worker_isolation():
 class ControllerProjectRuntime(ProjectWorker):
     """Controller-owned provider sessions and worker-only assignment tools."""
 
-    def __init__(self, *, app, endpoint, fetcher, **settings):
+    def __init__(self, *, app, transport: WorkerTransport, ledger, fetcher, **settings):
         super().__init__(**settings)
         self.app = app
-        self.endpoint = endpoint
+        self.transport = transport
+        self.ledger = ledger
         self.fetcher = fetcher
-        self._transferred = set()
+        self._transferred = None
 
-    @staticmethod
-    def _worker_ready(evidence):
-        return (
-            evidence.get("ready") is True
-            and type(evidence.get("memory_limit_bytes")) is int
-            and 0 < evidence["memory_limit_bytes"] <= 6 * 1024 * MIB
-            and all(type(evidence.get(key)) is int and evidence[key] > 0
-                    for key in ("process_limit", "cpu_quota_millis"))
-        )
+    def _ready_worker(self):
+        registration = self.transport.ready_worker()
+        if self._transferred is not None and self._transferred[0] != registration:
+            self._transferred = None
+        return registration
 
     def readiness_components(self):
         try:
-            channel = self.endpoint.connected_worker()
-            worker_ready = channel is not None and self._worker_ready(channel.readiness)
+            worker_ready = self._ready_worker() is not None
         except (OSError, RuntimeError, ValueError):
             worker_ready = False
         try:
@@ -516,10 +498,16 @@ class ControllerProjectRuntime(ProjectWorker):
         worker, inference = self.readiness_components()
         return {"ready": worker and inference}
 
-    def _operation_ready(self, operation):
-        if operation in {"thread_reconcile", "turn_reconcile", "turn_inspect", "turn_interrupt"}:
-            return self.app.ready(10)
-        return self.readiness()["ready"] is True
+    def _prepare_operation(self, assignment_id, workspace_id, operation, role):
+        if not self.app.ready(10):
+            raise AppServerError("project operation prerequisites are unavailable")
+        # A replacement may have registered since the pre-reservation check.
+        # Verify its snapshot after the potentially slow provider preflight.
+        if operation in {"thread_start", "turn_start"}:
+            self.prepare_execution(assignment_id, workspace_id, role)
+        elif (operation == "turn_inspect" and self._authorized(assignment_id, role)
+              and self._ready_worker() is not None):
+            self.prepare_execution(assignment_id, workspace_id, role)
 
     def prepare_execution(self, assignment_id, workspace_id, role):
         if role != "explorer" or not self._authorized(assignment_id, role):
@@ -527,12 +515,6 @@ class ControllerProjectRuntime(ProjectWorker):
         self._prepare_worker_snapshot(assignment_id, workspace_id, role)
 
     def request(self, assignment_id, workspace_id, operation, payload):
-        role = payload.get("role")
-        if operation in {"thread_start", "turn_start"}:
-            self.prepare_execution(assignment_id, workspace_id, role)
-        elif (operation == "turn_inspect" and self._authorized(assignment_id, role)
-              and self.endpoint.connected_worker() is not None):
-            self.prepare_execution(assignment_id, workspace_id, role)
         reply = super().request({
             "version": 3, "assignment_id": assignment_id, "workspace_id": workspace_id,
             "operation": operation, "payload": payload,
@@ -547,7 +529,7 @@ class ControllerProjectRuntime(ProjectWorker):
 
     def _verify_result_evidence(self, assignment_id, workspace_id, reply):
         evidence = reply["outcome"].get("evidence", [])
-        receipts = list(self.endpoint.ledger.worker_tool_receipts(
+        receipts = list(self.ledger.worker_tool_receipts(
             assignment_id, workspace_id, reply["thread_id"], reply["turn_id"],
         ))
         return bool(evidence) and all(self._citation_supported(item, receipts) for item in evidence)
@@ -593,12 +575,13 @@ class ControllerProjectRuntime(ProjectWorker):
         repository_id, revision, expected = self._expected_workspace(assignment_id)
         if expected != workspace_id:
             raise AppServerError("invalid controller snapshot binding")
-        channel = self.endpoint.connected_worker()
-        if channel is None:
+        registration = self._ready_worker()
+        if registration is None:
             raise AppServerError("assigned worker is unavailable")
-        key = (channel.worker_id, channel.incarnation_id, assignment_id, workspace_id)
-        if key in self._transferred:
+        key = (registration, assignment_id, workspace_id)
+        if key == self._transferred:
             return
+        self._transferred = None
         path = self.snapshot_root / workspace_id
         marker = path.with_name(workspace_id + ".commit")
         if not path.exists() and not path.is_symlink() and not marker.exists() and not marker.is_symlink():
@@ -611,11 +594,11 @@ class ControllerProjectRuntime(ProjectWorker):
             raise AppServerError("controller snapshot commit or authority is unverified")
         snapshot = WorkspaceSnapshot(workspace_id, path, revision, repository_id, "read", assignment_id,
                                      snapshot_content_digest(path))
-        self.endpoint.transfer_snapshot(snapshot, role=role, worker_ready=self._worker_ready)
-        self._transferred = {key}
+        self.transport.transfer_snapshot(registration, snapshot, role=role)
+        self._transferred = key
 
     def _workspace(self, assignment_id, workspace_id):
-        assignment = self.endpoint.ledger.assignment_record(assignment_id)
+        assignment = self.ledger.assignment_record(assignment_id)
         if assignment is None or assignment["workspace_id"] != workspace_id:
             raise AppServerError("assignment workspace identity mismatch")
         repository_id, revision = assignment["repository_id"], assignment["starting_commit"]
@@ -633,9 +616,12 @@ class ControllerProjectRuntime(ProjectWorker):
         from .adapters.app_server_v3 import V3WorkerToolDispatcher
 
         def forward(assignment_id, operation_id, payload):
-            return self.endpoint.forward_tool(
-                assignment_id, operation_id, payload, worker_ready=self._worker_ready,
-            )
+            # Provider callbacks run on a reader thread. Use the registration
+            # that acknowledged this exact snapshot, never a newly arrived peer.
+            binding = self._transferred
+            if binding is None or binding[1:] != (assignment_id, payload["workspace_id"]):
+                raise AppServerError("worker snapshot is unavailable")
+            return self.transport.forward_tool(binding[0], assignment_id, operation_id, payload)
 
         dispatcher = V3WorkerToolDispatcher(session, forward, authorize=lambda: self._authorized(assignment, role))
         return dispatcher, None

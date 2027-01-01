@@ -76,10 +76,52 @@ or before the configured UTC timestamp. The controller verifies REST and
 GraphQL creation identity and time before admission. Restart and edits do
 not renew eligibility.
 
-The controller and worker authenticate over private host-local Unix IPC.
-Requests and receipts identify the worker incarnation, assignment, generation,
-snapshot and operation. A repeated operation with a recorded result returns
-the same receipt. An uncertain operation is held for reconciliation.
+## Worker registration, dispatch and recovery
+
+The controller registers one worker over private host-local Unix IPC. Both
+entry points must explicitly agree on the same valid `CONNECTOR_WORKER_ID`,
+which comes from configuration and cannot be inferred from placement. Retained
+beta5 state uses the existing value `worker`. Another valid ID requires fresh
+state. Both set `CONNECTOR_WORKER_TRANSPORT=unix` and
+`CONNECTOR_WORKER_SOCKET=/run/codex-dot-native/tools.sock`. The controller sets
+`CONNECTOR_PEER_UID=12004` and the worker sets `CONNECTOR_PEER_UID=12001`.
+Each value is the expected peer UID for that process. Missing or invalid
+settings, an unsafe endpoint, a claimed-ID mismatch or a kernel peer mismatch
+prevent registration. The logical ID grants no authority by itself.
+
+Registration binds the authenticated logical worker ID to its durable private
+journal store ID and fresh process incarnation. The journal at
+`/var/lib/connector-tools` is exclusive to that worker. A replacement may
+continue its existing ownership only after exclusive journal access, with the
+same store ID and a new incarnation. Stale connections and receipts are fenced.
+The controller retains assignment, generation, snapshot, provider session,
+thread, turn and question bindings. Placement, socket path, task identity,
+process identity or heartbeat expiry cannot transfer ownership or authorize
+replay. Beta5 has one worker execution slot and one controller-wide active
+assignment slot, including work with an uncertain disposition.
+
+The transport-independent controller interface performs registration and
+readiness, transfers the exact pinned snapshot, dispatches typed list, read and
+search operations, reconciles status and validates operation receipts. The Unix
+adapter owns socket paths and kernel credentials. Application callers do not
+receive sockets, file descriptors or UID maps. Snapshot delivery is a bounded
+byte stream tied to the immutable repository revision, archive length and
+content digest. The adapter rejects truncated or oversized transfers,
+content mismatches, stale bindings and incorrect receipts. Repeated completed operations return their
+recorded receipt. Uncertain operations remain held for reconciliation.
+
+If either service restarts or the connection is lost, the controller reconciles
+the saved provider session and worker journal evidence before continuing. It
+may resend only the exact pinned snapshot when the replacement needs it. It
+does not redispatch an ambiguous operation, release a reservation, publish an
+unverified result or infer a new owner from a heartbeat. A missing or expired
+heartbeat means unavailable. `degraded` readiness blocks new admission until
+the controller and authenticated worker are healthy again.
+
+A future inter-host adapter could implement `WorkerTransport`, authenticate a
+remote principal and route by registered logical ID. Beta5 exposes no worker
+network listener and supports only the local adapter. It provides no worker
+certificates, multi-worker scheduling, concurrent dispatch or ownership migration.
 
 The configured heartbeat issue carries a reporter-owned [V3 heartbeat](../schemas/v3/heartbeat.schema.json).
 The controller updates its own comment after verifying the private repository
