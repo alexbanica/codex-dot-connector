@@ -47,6 +47,44 @@ class SnapshotReaderTests(unittest.TestCase):
   with self.assertRaises(SnapshotReadError):
    self.reader.list_files(limit=129)
 
+ def test_read_file_paginates_without_splitting_utf8_at_byte_limit(self):
+  payload='x'*4095+'é'+'tail'
+  (self.root/'unicode.txt').write_text(payload,encoding='utf-8')
+  first=self.reader.read_file('unicode.txt')
+  self.assertEqual(first['content'],'x'*4095)
+  self.assertEqual(len(first['content'].encode('utf-8')),4095)
+  self.assertTrue(first['truncated'])
+  self.assertEqual(first['next_offset'],4095)
+  second=self.reader.read_file('unicode.txt',offset=first['next_offset'])
+  self.assertEqual(second['content'],'é'+'tail')
+  self.assertFalse(second['truncated'])
+  self.assertEqual(second['next_offset'],len(payload.encode('utf-8')))
+
+ def test_read_file_rejects_malformed_and_incomplete_utf8(self):
+  from connector.adapters.runner_v3 import SnapshotReadError
+  (self.root/'malformed.txt').write_bytes(b'ok\xff')
+  (self.root/'incomplete.txt').write_bytes(b'ok\xc3')
+  (self.root/'split-malformed.txt').write_bytes(b'ok\xc3\xff')
+  with self.assertRaises(SnapshotReadError):
+   self.reader.read_file('malformed.txt')
+  with self.assertRaises(SnapshotReadError):
+   self.reader.read_file('incomplete.txt')
+  with self.assertRaises(SnapshotReadError):
+   self.reader.read_file('split-malformed.txt',limit=3)
+
+ def test_read_file_does_not_validate_bytes_beyond_page(self):
+  (self.root/'later-malformed.txt').write_bytes(b'ok\xff')
+  page=self.reader.read_file('later-malformed.txt',limit=2)
+  self.assertEqual(page['content'],'ok')
+  self.assertTrue(page['truncated'])
+  self.assertEqual(page['next_offset'],2)
+
+ def test_read_file_requires_room_for_one_complete_character(self):
+  from connector.adapters.runner_v3 import SnapshotReadError
+  (self.root/'wide.txt').write_text('é',encoding='utf-8')
+  with self.assertRaises(SnapshotReadError):
+   self.reader.read_file('wide.txt',limit=1)
+
  def test_search_is_recursive_bounded_and_rejects_symlinks(self):
   result=self.reader.search_text('needle')
   self.assertEqual(len(result['matches']),3)

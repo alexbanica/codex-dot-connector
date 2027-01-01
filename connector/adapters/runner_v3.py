@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import hmac
 import json
@@ -78,6 +79,11 @@ class SnapshotReader:
             return {"snapshot_id": self.snapshot_id, "path": path, "entries": entries, "next_cursor": next_cursor}
 
     def read_file(self, path: str, *, offset: int = 0, limit: int = MAX_READ_BYTES) -> dict:
+        """Return a UTF-8 page and byte offset for the next page.
+
+        ``next_offset`` always points after the returned complete characters;
+        callers should use it when ``truncated`` is true.
+        """
         parts = self._parts(path)
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= self.MAX_READ_BYTES:
             raise SnapshotReadError("invalid read range")
@@ -86,19 +92,34 @@ class SnapshotReader:
             if info.st_size > self.MAX_FILE_BYTES:
                 raise SnapshotReadError("snapshot file exceeds read policy")
             os.lseek(file_fd, offset, os.SEEK_SET)
-            data = os.read(file_fd, limit + 1)
-            if len(data) > limit:
-                data = data[:limit]
-                truncated = True
-            else:
-                truncated = offset + len(data) < info.st_size
+            # Read at most three lookahead bytes so a character that straddles
+            # the byte limit can be validated without returning a partial code
+            # point. Decode only the requested prefix and, if it ends inside a
+            # character, the bytes needed to validate that character. Invalid
+            # bytes later in the file do not poison an otherwise valid page.
+            data = os.read(file_fd, limit + 3)
+            at_eof = offset + len(data) >= info.st_size
+            prefix = data[:limit]
             try:
-                content = data.decode("utf-8")
+                decoder = codecs.getincrementaldecoder("utf-8")("strict")
+                text = decoder.decode(prefix, final=at_eof and len(data) <= limit)
+                if decoder.getstate()[0]:
+                    for index in range(limit, len(data)):
+                        if decoder.decode(data[index:index + 1], final=False):
+                            break
+                    else:
+                        decoder.decode(b"", final=True)
             except UnicodeDecodeError:
                 raise SnapshotReadError("snapshot file is not UTF-8 text") from None
+            content = text
+            consumed = len(content.encode("utf-8"))
+            if consumed == 0 and offset < info.st_size:
+                raise SnapshotReadError("read limit is too small for the next UTF-8 character")
+            next_offset = offset + consumed
+            truncated = next_offset < info.st_size
             return {
                 "snapshot_id": self.snapshot_id, "path": path, "offset": offset,
-                "content": content, "truncated": truncated,
+                "content": content, "truncated": truncated, "next_offset": next_offset,
             }
 
     def search_text(self, query: str, path: str = "", *, max_results: int = 32,

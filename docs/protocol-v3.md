@@ -64,3 +64,8 @@ summary and evidence fields with repository-relative paths and optional line
 ranges. Approval commands are outside the read-only profile. Completion
 describes a worker outcome. Integration-gated dependencies remain blocked
 until verified integration and the required handoff are available.
+
+For a paginated snapshot text read, the byte limit bounds the returned UTF-8
+content. While the result reports truncation, pass its next_offset value as
+the offset for the next read. Use a limit of at least four bytes to accommodate
+any UTF-8 character.

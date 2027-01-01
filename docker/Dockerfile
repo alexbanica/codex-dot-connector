@@ -33,6 +33,7 @@ RUN codex --version | grep -Fx 'codex-cli 0.180.0' \
     && install -d -m 0700 -o 12003 -g 12000 /var/lib/connector-v3-broker \
     && install -d -m 2750 -o 12003 -g 12000 /var/lib/connector-v3-broker/snapshots \
     && install -d -m 0700 -o 12004 -g 12000 /var/lib/connector-v3-workflow \
+    && install -d -m 0700 -o 12004 -g 12000 /var/lib/connector-v3-evidence \
     && install -d -m 0700 -o 12002 -g 12000 /var/lib/codex /var/lib/probe \
     && install -d -m 0500 -o 12005 -g 12000 /var/lib/connector-v3-inference/cwd \
     && install -d -m 0700 -o 12005 -g 12000 /var/lib/codex-v3

@@ -223,7 +223,8 @@ def start_role_thread(server, workspace: Path, policy: RolePolicy, timeout: floa
 class V3RoleSession:
     """Typed read-only role session returning only schema-checked JSON objects."""
 
-    def __init__(self, server, workspace: Path, policy: RolePolicy, *, isolation_verified: bool):
+    def __init__(self, server, workspace: Path, policy: RolePolicy, *, isolation_verified: bool,
+                 tool_evidence=None, evidence_binding: tuple[str, str, str] | None = None):
         if not isolation_verified:
             raise AppServerError("V3 service isolation is not verified")
         self.server = server
@@ -234,7 +235,8 @@ class V3RoleSession:
         self.thread_id = None
         self.turn_id = None
         self.output_schema = None
-        self._successful_tool_calls: set[tuple[str, str]] = set()
+        self.tool_evidence = tool_evidence
+        self.evidence_binding = evidence_binding
 
     def create(self, timeout: float) -> str:
         if self.thread_id is not None:
@@ -291,12 +293,6 @@ class V3RoleSession:
         durable_turn = next((turn for turn in turns if isinstance(turn, dict) and turn.get("id") == turn_id), None)
         if durable_turn is None:
             raise AppServerError("durable V3 thread or turn binding is unavailable")
-        for item in durable_turn.get("items", []):
-            if (isinstance(item, dict) and item.get("type") == "dynamicToolCall"
-                    and item.get("tool") in {"list_files", "read_file", "search_text"}
-                    and item.get("status") == "completed" and item.get("success") is True
-                    and isinstance(item.get("id"), str)):
-                self._successful_tool_calls.add((item["id"], item["tool"]))
         result = self.server.request("thread/resume", {
             "threadId": thread_id, "cwd": str(self.workspace), "model": self.policy.model,
             "environments": [],
@@ -416,7 +412,10 @@ class V3RoleSession:
                     call_id = item.get("id")
                     if (item.get("tool") not in {"list_files", "read_file", "search_text"}
                             or item.get("status") != "completed" or item.get("success") is not True
-                            or (call_id, item.get("tool")) not in self._successful_tool_calls):
+                            or self.tool_evidence is None or self.evidence_binding is None
+                            or not self.tool_evidence.contains(
+                                *self.evidence_binding, self.thread_id, self.turn_id, call_id, item["tool"],
+                            )):
                         raise AppServerError("V3 turn contains an unauthorized dynamic tool item")
                 elif item.get("type") not in {"userMessage", "reasoning", "agentMessage"}:
                     raise AppServerError("V3 turn contains an unsupported tool item")
@@ -480,7 +479,14 @@ class V3DynamicToolDispatcher:
         content = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         if len(content.encode("utf-8")) > 32768:
             raise AppServerError("V3 dynamic tool result exceeds limit")
-        self.session._successful_tool_calls.add((params["callId"], tool))
+        if self.session.tool_evidence is None or self.session.evidence_binding is None:
+            raise AppServerError("independent V3 tool evidence is unavailable")
+        # Persist before returning success to app-server. A failed write means the
+        # tool call is not acknowledged and cannot authorize a later result.
+        self.session.tool_evidence.record(
+            *self.session.evidence_binding, params["threadId"], params["turnId"],
+            params["callId"], tool,
+        )
         return {"contentItems": [{"type": "inputText", "text": content}], "success": True}
 
 

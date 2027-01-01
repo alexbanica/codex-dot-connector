@@ -34,6 +34,12 @@ snapshots and inference IPC.
 - Provision the V3 inference home through the login-v3 operator service.
   Run broker, worker and inference before controller initialization or startup
   with V3 enabled. The services verify Unix peer identities.
+- Retain the v3-tool-evidence volume across worker restarts. Only the V3
+  worker mounts it. The bounded journal holds tool-call identities used to
+  verify recovered results. It stops accepting new receipts at 4096 records
+  or 1 MiB, whichever is reached first. Existing receipts remain available
+  for recovery. Retain the journal with the matching session and ledger state
+  when archiving a retired workload.
 - Keep the existing Compose project name so legacy volumes remain attached.
   Default allocations total 8 GiB for the controller, legacy worker, broker,
   V3 worker and V3 inference.
@@ -48,9 +54,9 @@ profile, identity or mount changes after quiescing work.
 
 Quiesce assignments and wait for accepted work and outbox delivery before
 taking a consistent backup. Retain the SQLite ledger and any companion
-state with the matching legacy and V3 session homes. Initialize with the
-same verified queue, reporter and volume identities. The V3 adapter adds its
-tables after validating the legacy schema and preserves existing jobs and
+state with the matching legacy and V3 session homes and V3 tool evidence.
+Initialize with the same verified queue, reporter and volume identities.
+The V3 adapter adds its tables after validating the legacy schema and preserves existing jobs and
 outbox records. A mismatched or partial V3 schema blocks startup.
 
 To disable V3, stop admission and reconcile outstanding work first. Keep

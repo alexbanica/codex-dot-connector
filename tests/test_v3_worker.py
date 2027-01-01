@@ -97,6 +97,48 @@ class SessionAdapterTests(unittest.TestCase):
   _validate_schema_definition(V3_OUTCOME_SCHEMA)
 
 class DynamicToolTests(unittest.TestCase):
+ def test_restart_requires_private_assignment_bound_tool_receipt(self):
+  from unittest.mock import Mock
+  from connector.adapters.app_server_v3 import RolePolicy,V3RoleSession,V3DynamicToolDispatcher,V3_OUTCOME_SCHEMA
+  from connector.worker_v3 import ToolEvidenceJournal
+  with tempfile.TemporaryDirectory() as temporary:
+   root=Path(temporary);workspace=root/'workspace';workspace.mkdir()
+   evidence=ToolEvidenceJournal(root/'private-evidence')
+   policy=RolePolicy('developer','model','high','rules','0'*64)
+   initial=V3RoleSession(Mock(workspace=workspace),workspace,policy,isolation_verified=True,
+                         tool_evidence=evidence,evidence_binding=('assignment','workspace-id','0'*64))
+   initial.thread_id='thread_1';initial.turn_id='turn_1'
+   reader=Mock();reader.read_file.return_value={'snapshot_id':'commit','path':'README.md','content':'fixture','truncated':False}
+   request={'threadId':'thread_1','turnId':'turn_1','callId':'call_1','namespace':None,
+            'tool':'read_file','arguments':{'path':'README.md'}}
+   self.assertTrue(V3DynamicToolDispatcher(initial,reader).handle(request)['success'])
+   items=[{'type':'dynamicToolCall','id':'call_1','tool':'read_file','status':'completed','success':True},
+          {'type':'agentMessage','phase':'final_answer',
+           'text':'{"kind":"result","status":"complete","summary":"ok","evidence":[]}'}]
+   initial.turn_id='turn_2'
+   initial.output_schema=V3_OUTCOME_SCHEMA
+   initial.server.request.return_value={
+    'thread':{'id':'thread_1','turns':[{'id':'turn_2','status':'completed','items':items}]},
+   }
+   with self.assertRaises(AppServerError):
+    initial.read_result(1)
+   for binding,accepted in ((('assignment','workspace-id','0'*64),True),
+                            (('other-assignment','workspace-id','0'*64),False)):
+    with self.subTest(binding=binding):
+     server=Mock(workspace=workspace)
+     server.request.side_effect=[
+      {'thread':{'id':'thread_1','turns':[{'id':'turn_1','status':'completed','items':items}]}},
+      {'thread':{'id':'thread_1'}},
+      {'thread':{'id':'thread_1','turns':[{'id':'turn_1','status':'completed','items':items}]}},
+     ]
+     session=V3RoleSession(server,workspace,policy,isolation_verified=True,
+                           tool_evidence=ToolEvidenceJournal(root/'private-evidence'),evidence_binding=binding)
+     session.resume('thread_1','turn_1','0'*64,1,output_schema=V3_OUTCOME_SCHEMA)
+     if accepted:
+      self.assertEqual(session.read_result(1)['status'],'complete')
+     else:
+      with self.assertRaises(AppServerError):session.read_result(1)
+
  def test_catalog_dispatch_binds_call_to_current_thread_and_turn(self):
   from unittest.mock import Mock
   from connector.adapters.app_server_v3 import RolePolicy, V3RoleSession, V3DynamicToolDispatcher, V3_DYNAMIC_TOOLS
@@ -110,6 +152,9 @@ class DynamicToolTests(unittest.TestCase):
    ]
    policy=RolePolicy('developer','model','high','rules','0'*64)
    session=V3RoleSession(server,workspace,policy,isolation_verified=True)
+   from connector.worker_v3 import ToolEvidenceJournal
+   session.tool_evidence=ToolEvidenceJournal(Path(temporary)/'evidence')
+   session.evidence_binding=('assignment','workspace-id',policy.definition_digest)
    session.create(1)
    from connector.adapters.app_server_v3 import V3_OUTCOME_SCHEMA
    session.start_turn('read files',V3_OUTCOME_SCHEMA,1)
@@ -163,7 +208,7 @@ class ProjectWorkerTests(unittest.TestCase):
    workspace.chmod(0o500);(workspace/'README.md').chmod(0o400)
    marker=workspace.with_name(workspace.name+'.commit')
    marker.write_text(commit);marker.chmod(0o400)
-   worker=ProjectWorker(workflow_home=workflow,snapshot_root=snapshots,
+   worker=ProjectWorker(workflow_home=workflow,snapshot_root=snapshots,evidence_root=root/'evidence',
                         profile_digest='b'*64,allowed_roles={'developer':'c'*64},
                         grants={assignment:(repo,commit)})
    worker.readiness=Mock(return_value={'ready':True})

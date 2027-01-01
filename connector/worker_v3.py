@@ -30,6 +30,103 @@ from .adapters.workflow_v3 import verify_inventory
 _MAX_REQUEST = 24 * 1024
 _MAX_RESPONSE = 32 * 1024
 _ALLOWED_OPERATIONS = {"thread_start", "thread_reconcile", "turn_start", "turn_reconcile", "turn_inspect", "turn_interrupt"}
+_TOOL_EVIDENCE_FILE = "successful-tool-calls.json"
+_MAX_TOOL_EVIDENCE_RECORDS = 4096
+_MAX_TOOL_EVIDENCE_BYTES = 1024 * 1024
+
+
+class ToolEvidenceJournal:
+    """Private bounded receipts for successfully completed read-only tool calls."""
+
+    _FIELDS = ("assignment_id", "workspace_id", "role", "thread_id", "turn_id", "call_id", "tool")
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = self.root / _TOOL_EVIDENCE_FILE
+        self._lock = threading.RLock()
+        self._verify_directory()
+        if self.path.exists() or self.path.is_symlink():
+            self._read()
+
+    def _verify_directory(self):
+        info = self.root.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise AppServerError("V3 tool evidence directory is not private and worker-owned")
+
+    def _read(self):
+        self._verify_directory()
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return []
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > _MAX_TOOL_EVIDENCE_BYTES):
+            raise AppServerError("V3 tool evidence journal is unsafe")
+        fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            raw = os.read(fd, _MAX_TOOL_EVIDENCE_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > _MAX_TOOL_EVIDENCE_BYTES:
+            raise AppServerError("V3 tool evidence journal exceeds limit")
+        try:
+            entries = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise AppServerError("V3 tool evidence journal is invalid") from None
+        if not isinstance(entries, list) or len(entries) > _MAX_TOOL_EVIDENCE_RECORDS:
+            raise AppServerError("V3 tool evidence journal is invalid")
+        for entry in entries:
+            if (not isinstance(entry, dict) or set(entry) != set(self._FIELDS)
+                    or any(not isinstance(entry[field], str) or not entry[field] or len(entry[field]) > 128
+                           for field in self._FIELDS)
+                    or entry["tool"] not in {"list_files", "read_file", "search_text"}):
+                raise AppServerError("V3 tool evidence journal is invalid")
+        return entries
+
+    def contains(self, assignment_id, workspace_id, role, thread_id, turn_id, call_id, tool):
+        wanted = dict(zip(self._FIELDS, (assignment_id, workspace_id, role, thread_id, turn_id, call_id, tool)))
+        with self._lock:
+            return wanted in self._read()
+
+    def record(self, assignment_id, workspace_id, role, thread_id, turn_id, call_id, tool):
+        entry = dict(zip(self._FIELDS, (assignment_id, workspace_id, role, thread_id, turn_id, call_id, tool)))
+        if (any(not isinstance(entry[field], str) or not entry[field] or len(entry[field]) > 128
+                for field in self._FIELDS)
+                or entry["tool"] not in {"list_files", "read_file", "search_text"}):
+            raise AppServerError("invalid V3 tool evidence binding")
+        with self._lock:
+            entries = self._read()
+            if entry in entries:
+                return
+            if len(entries) >= _MAX_TOOL_EVIDENCE_RECORDS:
+                raise AppServerError("V3 tool evidence capacity exhausted")
+            entries.append(entry)
+            raw = json.dumps(entries, separators=(",", ":")).encode("utf-8")
+            if len(raw) > _MAX_TOOL_EVIDENCE_BYTES:
+                raise AppServerError("V3 tool evidence journal exceeds limit")
+            self._verify_directory()
+            fd, temporary_name = tempfile.mkstemp(prefix=f".{_TOOL_EVIDENCE_FILE}.", suffix=".tmp", dir=self.root)
+            temporary = Path(temporary_name)
+            os.fchmod(fd, 0o600)
+            try:
+                with os.fdopen(fd, "wb", closefd=True) as stream:
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, self.path)
+                directory_fd = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except BaseException:
+                try:
+                    temporary.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
 
 
 class ProjectWorker:
@@ -50,9 +147,13 @@ class ProjectWorker:
         runtime_limit_seconds: int = 3600,
         output_limit_bytes: int = 1048576,
         workflow_revision: str | None = None,
+        evidence_root: Path | None = None,
     ):
         self.workflow_home = workflow_home.resolve(strict=True)
         self.snapshot_root = snapshot_root.resolve(strict=True)
+        self.tool_evidence = ToolEvidenceJournal(evidence_root or Path(os.environ.get(
+            "CODEX_DOT_V3_EVIDENCE_ROOT", "/var/lib/connector-v3-evidence",
+        )))
         self.codex_executable = codex_executable
         self.codex_home = (codex_home or Path(os.environ.get("CODEX_HOME", "/var/lib/codex"))).resolve()
         self.profile_digest = profile_digest
@@ -160,7 +261,11 @@ class ProjectWorker:
                 role_file = self.workflow_home / "agents" / f"{role}.toml"
                 policy = load_role_policy(role_file, role)
                 app = V3AppServer(workspace, self.codex_executable, proxy_socket_path=self.inference_socket_path)
-                session = V3RoleSession(app, workspace, policy, isolation_verified=True)
+                session = V3RoleSession(
+                    app, workspace, policy, isolation_verified=True,
+                    tool_evidence=self.tool_evidence,
+                    evidence_binding=(assignment, workspace_id, policy.definition_digest),
+                )
                 reader = SnapshotReader(workspace, workspace_id)
                 dispatcher = V3DynamicToolDispatcher(
                     session, reader, authorize=lambda: self._authorized(assignment, role),
@@ -290,7 +395,11 @@ class ProjectWorker:
             proxy_socket_path=self.inference_socket_path,
         )
         app._ensure_started(30)
-        session = V3RoleSession(app, workspace, policy, isolation_verified=True)
+        session = V3RoleSession(
+            app, workspace, policy, isolation_verified=True,
+            tool_evidence=self.tool_evidence,
+            evidence_binding=(assignment_id, workspace_id, policy.definition_digest),
+        )
         session.resume(thread_id, turn_id, policy.definition_digest, 30,
                        output_schema=V3_OUTCOME_SCHEMA)
         reader = SnapshotReader(workspace, workspace_id)

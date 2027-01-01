@@ -57,6 +57,7 @@ services:
       CODEX_DOT_V3_INFERENCE_SOCKET: /run/codex-dot-inference/app-server.sock
       CODEX_DOT_V3_WORKFLOW_ROOT: /var/lib/connector-v3-workflow
       CODEX_DOT_V3_SNAPSHOT_ROOT: /var/lib/connector-v3-snapshots
+      CODEX_DOT_V3_EVIDENCE_ROOT: /var/lib/connector-v3-evidence
       CODEX_DOT_V3_WORKER_SOCKET: /run/codex-dot/worker-v3.sock
       CODEX_DOT_V3_WORKFLOW_DIGEST: "${V3_WORKFLOW_BUNDLE_SHA256:-}"
     command: [python, -m, connector.worker_v3]
@@ -69,6 +70,7 @@ services:
       - inference-ipc:/run/codex-dot-inference:ro
       - workflow-bundle:/var/lib/connector-v3-workflow:ro
       - snapshots:/var/lib/connector-v3-snapshots:ro
+      - v3-tool-evidence:/var/lib/connector-v3-evidence
       - type: bind
         source: "${CONNECTOR_CONFIG:?set CONNECTOR_CONFIG}"
         target: /etc/connector/config.toml
@@ -181,6 +183,7 @@ volumes:
   workflow-bundle:
   repository-credentials:
   snapshots:
+  v3-tool-evidence:
   codex-v3:
 networks:
   github:
