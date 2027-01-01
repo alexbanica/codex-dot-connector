@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 from .adapters.github import GitHubClient, GitHubError
 from .adapters.store import ControllerLock, Store
@@ -39,8 +40,19 @@ def run_project_services(config, token, stop_event, *, store, fetcher, runtime, 
         return value.v3
 
     lifecycle = ProjectLifecycle(ledger, queue, fetcher, runtime, current_profile, stop_event)
+    next_heartbeat = 0.0
     while not stop_event.is_set():
         verify_storage_budget(config.state_dir, config.v3.disk_limit_mb * MIB, reserve=2 * MIB)
+        if time.monotonic() >= next_heartbeat:
+            try:
+                current = current_profile()
+                worker_ready, inference_ready = runtime.readiness_components()
+                queue.heartbeat(controller=current.enabled and fetcher.readiness(),
+                                worker=worker_ready, inference=inference_ready,
+                                busy=lifecycle.busy(), interval=config.poll_seconds)
+            except (GitHubError, OSError, RuntimeError, ValueError):
+                pass
+            next_heartbeat = time.monotonic() + config.poll_seconds
         if runtime.app.process is None or runtime.app.process.poll() is not None or runtime.app._fatal:
             raise ProjectExecutionUnavailable("controller inference process stopped")
         try:
@@ -49,6 +61,27 @@ def run_project_services(config, token, stop_event, *, store, fetcher, runtime, 
             pass
         stop_event.wait(1 if lifecycle.busy() else config.poll_seconds)
 
+
+
+
+def native_assignment_authorized(state_path, startup, current, assignment, role):
+    from .adapters.store_v3 import persisted_repository_scope_matches
+
+    profile = startup.v3
+    grant = profile.grant_map.get(assignment)
+    if grant is None:
+        return False
+    registration = current.v3.repository_map.get(grant.repository_id)
+    return (
+        (current.owner, current.repository, current.repository_id, current.reporter_user_id)
+        == (startup.owner, startup.repository, startup.repository_id, startup.reporter_user_id)
+        and current.v3.enabled and current.v3.queue_cutover == profile.queue_cutover
+        and current.v3.grant_map.get(assignment) == grant
+        and registration == profile.repository_map.get(grant.repository_id)
+        and persisted_repository_scope_matches(state_path, assignment, registration)
+        and role in grant.permitted_roles
+        and current.v3.role_profile_map.get(role) == profile.role_profile_map.get(role)
+    )
 
 def run_native(config, token, stop_event, *, current_config):
     """Start the credential-owning controller and its isolated provider subprocess."""
@@ -104,18 +137,7 @@ def run_native(config, token, stop_event, *, current_config):
                     fetcher = LocalRepositoryFetcher.from_config(profile, root)
 
                     def authorize(assignment, role_name):
-                        current = current_config()
-                        grant = profile.grant_map.get(assignment)
-                        return (
-                            (current.owner, current.repository, current.repository_id, current.reporter_user_id)
-                            == (config.owner, config.repository, config.repository_id, config.reporter_user_id)
-                            and current.v3.enabled and current.v3.queue_cutover == profile.queue_cutover
-                            and grant is not None and current.v3.grant_map.get(assignment) == grant
-                            and current.v3.repository_map.get(grant.repository_id)
-                            == profile.repository_map.get(grant.repository_id)
-                            and role_name in grant.permitted_roles
-                            and current.v3.role_profile_map.get(role_name) == profile.role_profile_map.get(role_name)
-                        )
+                        return native_assignment_authorized(state_path, config, current_config(), assignment, role_name)
 
                     with WorkerEndpoint(
                         Path("/run/codex-dot-native/tools.sock"), ledger, {worker_uid: "worker"},

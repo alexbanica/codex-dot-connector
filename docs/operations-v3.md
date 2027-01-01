@@ -202,3 +202,20 @@ Configure the effective digest under `v3.role_profiles`. Startup verifies the
 staged inventory and effective digest. A resumed session needs the original
 effective role binding as well as the same durable thread and turn. Hold a
 session whose prior effective role cannot be established.
+
+### Final local fixture evidence
+
+Python 3.13 ran 126 tests and the compile check passed. The disposable Compose
+run used the normal controller and worker entry points on amd64 image
+`sha256:ec505b661470b13740eb52ab430f47c395104a11b5266d0e59716f58305841e1`.
+The runtime source diff from `2e8392c75bddf5c2f020c3176a283d049cee896c`
+has SHA-256 `15e9bb90307ce30443b0b6101d9a61029285e8ac7163a7400b24ff6579c8debb`.
+
+The synthetic queue and provider fixture verified repository evidence from
+`4f6b8e3d71d67a9b0891923462c2050f70f0eb74`, controller replacement while
+waiting, same-thread continuation, worker replacement, interruption during
+worker outage and historical queue exclusion. Heartbeat transitioned from idle
+to degraded to idle with a 15-second expiry at the fixture poll rate. The
+controller repository scratch limit was 512 MiB. The runtime evidence JSON
+has SHA-256 `b8bd3531815f4ca2a896400527fd23437a1377b6cdbf565afb4a1084da47edc1`.
+Pi and Swarm acceptance require a separate authorized run.

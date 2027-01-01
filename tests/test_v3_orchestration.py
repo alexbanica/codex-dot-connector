@@ -166,8 +166,26 @@ class AssignmentQueryTests(unittest.TestCase):
 
         changed = replace(self.registration, canonical_remote="https://github.com/example-org/fork", provider_id="456")
         self.current[0] = replace(self.current[0], repositories=(changed,))
+        from connector.config import ControllerConfig, RoleProfileV3
+        from connector.controller import native_assignment_authorized
+
+        profile = replace(self.current[0], role_profiles=(RoleProfileV3("explorer", "b" * 64),))
+        startup = ControllerConfig("org", "repo", 7, 9, 10, frozenset({4}), frozenset({9}), v3=profile)
         reopened = Store(self.store.path)
         try:
+            recovered = V3Store(reopened, 7)
+            self.assertFalse(native_assignment_authorized(
+                self.store.path, startup, startup, self.assignment_id, "explorer",
+            ))
+            old_config = replace(startup, v3=replace(profile, repositories=(self.registration,)))
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=1) as tool_reader:
+                allowed = tool_reader.submit(
+                    native_assignment_authorized, self.store.path, old_config, old_config,
+                    self.assignment_id, "explorer",
+                )
+                self.assertTrue(allowed.result(timeout=3))
             queries = AssignmentQueries(V3Store(reopened, 7), lambda: self.current[0])
             candidate = self.Candidate(6, command=self.Command(
                 "inspect", str(self.uuid4()), assignment_id=self.assignment_id,

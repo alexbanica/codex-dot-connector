@@ -1,6 +1,8 @@
 """Verified private issue queue admission for V3 commands."""
 
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+import json
 
 from ..domain.v3 import Candidate, issue_creation_time
 from . import protocol_v3
@@ -75,6 +77,30 @@ class V3Queue:
             else:
                 yield Candidate(number, command=command, author_id=author_id, app_id=app_id, **creation)
 
+    def heartbeat(self, *, controller, worker, inference, busy, interval):
+        now = datetime.now(UTC).replace(microsecond=0)
+        payload = {
+            "version": 3, "producer": "codex-dot-connector-v3", "kind": "heartbeat",
+            "timestamp": now.isoformat().replace("+00:00", "Z"),
+            "expires_at": (now + timedelta(seconds=max(15, interval * 3))).isoformat().replace("+00:00", "Z"),
+            "controller_ready": controller, "worker_ready": worker, "inference_ready": inference,
+            "state": "degraded" if not (controller and worker and inference) else ("busy" if busy else "idle"),
+        }
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        self.verify_reporter()
+        try:
+            owned = [comment["id"] for comment in self.client.comments(self.config.heartbeat_issue)
+                     if type(comment.get("id")) is int and comment["id"] > 0
+                     and _heartbeat_comment(comment, self.config)]
+            self.verify_reporter()
+            if owned:
+                result = self.client.update_comment(max(owned), body)
+            else:
+                result = self.client.create_comment(self.config.heartbeat_issue, body)
+            return _matches(result, body, self.config)
+        except CommentHistoryUnavailable:
+            return False
+
     def deliver(self, number: int, body: str) -> bool:
         if not isinstance(body, str) or len(body.encode("utf-8")) > protocol_v3.MAX_EVENT_BYTES:
             return False
@@ -114,3 +140,15 @@ def _matches(comment, body, config):
     return (isinstance(user, dict) and type(user.get("id")) is int
             and user["id"] == config.reporter_user_id and comment.get("body") == body
             and (not config.shares_reporter_identity or comment.get("performed_via_github_app") is None))
+
+
+def _heartbeat_comment(comment, config):
+    body = comment.get("body")
+    if not isinstance(body, str) or len(body) > 1024 or not _matches(comment, body, config):
+        return False
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(payload, dict) and type(payload.get("version")) is int and payload["version"] == 3
+            and payload.get("producer") == "codex-dot-connector-v3" and payload.get("kind") == "heartbeat")

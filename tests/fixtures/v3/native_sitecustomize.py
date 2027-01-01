@@ -77,12 +77,29 @@ class QueueEndpoint(BaseHTTPRequestHandler):
             }}}})
         elif path.endswith("/comments"):
             number = int(path.split("/")[-2])
-            entry = {"user": {"id": 99}, "body": data["body"]}
-            self.comments_path(number).write_text(json.dumps(self.comments(number) + [entry]))
+            comments = self.comments(number)
+            entry = {"id": number * 1000 + len(comments) + 1, "user": {"id": 99}, "body": data["body"]}
+            self.comments_path(number).write_text(json.dumps(comments + [entry]))
             print(data["body"], flush=True)
             self.reply(entry)
         else:
             self.send_error(404)
+
+    def do_PATCH(self):
+        if not self.authorize():
+            return
+        identifier = int(urlsplit(self.path).path.rsplit("/", 1)[-1])
+        number = identifier // 1000
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["body"]
+        comments = self.comments(number)
+        for comment in comments:
+            if comment.get("id") == identifier:
+                comment["body"] = body
+                self.comments_path(number).write_text(json.dumps(comments))
+                print(body, flush=True)
+                self.reply(comment)
+                return
+        self.send_error(404)
 
     @staticmethod
     def comments_path(number):

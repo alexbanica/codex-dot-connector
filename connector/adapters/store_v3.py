@@ -4,7 +4,7 @@ import json
 import re
 import secrets
 import sqlite3
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from uuid import uuid4
 
 from ..domain.v3 import Candidate, issue_creation_time
@@ -839,6 +839,19 @@ class V3Store:
             raise ValueError("verified effect outcomes must clear their intent")
         self.db.execute("UPDATE v3_assignments SET state=?,effect_intent=?,updated_at=? WHERE assignment_id=?",
                         (observed_state, None if clear_intent else expected_intent, _timestamp(), assignment_id))
+
+
+def persisted_repository_scope_matches(path, assignment_id, registration):
+    """Check durable tool authority using a read-only connection in the calling thread."""
+    if registration is None:
+        return False
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            row = db.execute("SELECT repository_scope FROM v3_assignment_scopes WHERE assignment_id=?",
+                             (assignment_id,)).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None and row[0] == V3Store.repository_scope(registration)
 
 
 class WorkerOperationStore:

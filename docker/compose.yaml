@@ -45,7 +45,7 @@ services:
     secrets: [github_token]
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=160m,mode=1777
-      - /var/lib/connector/repository-data:rw,noexec,nosuid,nodev,size=2g,mode=0700,uid=12001,gid=12000
+      - /var/lib/connector/repository-data:rw,noexec,nosuid,nodev,size=512m,mode=0700,uid=12001,gid=12000
 
   worker:
     <<: *runtime

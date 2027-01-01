@@ -80,3 +80,11 @@ The controller and worker authenticate over private host-local Unix IPC.
 Requests and receipts identify the worker incarnation, assignment, generation,
 snapshot and operation. A repeated operation with a recorded result returns
 the same receipt. An uncertain operation is held for reconciliation.
+
+The configured heartbeat issue carries a reporter-owned [V3 heartbeat](../schemas/v3/heartbeat.schema.json).
+The controller updates its own comment after verifying the private repository
+and reporter identity. Readiness reports the controller, authenticated worker,
+and isolated inference separately. A failed component yields `degraded`;
+otherwise the state is `idle` or `busy`. Consumers consider a missing or expired
+heartbeat unavailable regardless of the previous state. No assignment contents
+or secrets appear in the heartbeat.

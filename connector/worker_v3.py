@@ -500,16 +500,21 @@ class ControllerProjectRuntime(ProjectWorker):
                     for key in ("process_limit", "cpu_quota_millis"))
         )
 
-    def readiness(self, _config=None):
+    def readiness_components(self):
         try:
             channel = self.endpoint.connected_worker()
-            if channel is None or not self._worker_ready(channel.readiness):
-                return {"ready": False}
-            if not self.app.ready(10):
-                return {"ready": False}
-            return {"ready": True}
+            worker_ready = channel is not None and self._worker_ready(channel.readiness)
         except (OSError, RuntimeError, ValueError):
-            return {"ready": False}
+            worker_ready = False
+        try:
+            inference_ready = self.app.ready(10)
+        except (OSError, RuntimeError, ValueError):
+            inference_ready = False
+        return worker_ready, inference_ready
+
+    def readiness(self, _config=None):
+        worker, inference = self.readiness_components()
+        return {"ready": worker and inference}
 
     def _operation_ready(self, operation):
         if operation in {"thread_reconcile", "turn_reconcile", "turn_inspect", "turn_interrupt"}:

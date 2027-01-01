@@ -53,6 +53,32 @@ class QueueV3Tests(unittest.TestCase):
                 if reason is None:
                     self.assertEqual((result.issue_node_id, result.issue_created_at), ("I_1", fresh))
 
+    def test_heartbeat_updates_only_verified_reporter_and_expires(self):
+        import json
+        from datetime import UTC, datetime
+
+        self.client.authenticated_user_id.return_value = 4
+        self.client.comments.return_value = []
+        self.client.create_comment.side_effect = lambda _, body: {"id": 8, "body": body, "user": {"id": 4}}
+        self.client.update_comment.side_effect = lambda key, body: {"id": key, "body": body, "user": {"id": 4}}
+        queue = V3Queue(self.client, self.config)
+        self.assertTrue(queue.heartbeat(controller=True, worker=True, inference=True, busy=False, interval=15))
+        issue, initial = self.client.create_comment.call_args.args
+        self.assertEqual(issue, self.config.heartbeat_issue)
+        payload = json.loads(initial)
+        self.assertEqual(payload["state"], "idle")
+        self.assertGreater(datetime.fromisoformat(payload["expires_at"]), datetime.now(UTC))
+        self.client.comments.return_value = [
+            {"id": 8, "body": initial, "user": {"id": 4}},
+            {"id": 9, "body": initial, "user": {"id": 99}},
+        ]
+        for ready, expected in ((False, "degraded"), (True, "idle")):
+            self.assertTrue(queue.heartbeat(controller=True, worker=ready, inference=True, busy=False, interval=15))
+            key, body = self.client.update_comment.call_args.args
+            self.assertEqual(key, 8)
+            self.assertEqual(json.loads(body)["state"], expected)
+            self.assertEqual(json.loads(body)["worker_ready"], ready)
+
     def test_disabled_queue_does_not_poll(self):
         self.config.v3 = V3Config()
         self.assertEqual(list(V3Queue(self.client, self.config).candidates()), [])
