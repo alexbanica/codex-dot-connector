@@ -43,6 +43,18 @@ _OWNERSHIP_DDL = {
 }
 
 
+_SESSION_PROFILES_DDL = (
+    "CREATE TABLE v3_session_profiles (session_id TEXT PRIMARY KEY REFERENCES v3_sessions(session_id), "
+    "role_digest TEXT NOT NULL)"
+)
+
+
+_ASSIGNMENT_SCOPE_DDL = (
+    "CREATE TABLE v3_assignment_scopes (assignment_id TEXT PRIMARY KEY REFERENCES v3_assignments(assignment_id), "
+    "repository_scope TEXT NOT NULL)"
+)
+
+
 _OPERATION_KEY = "PRIMARY KEY (assignment_id,generation,operation_id)"
 _DRAFT_OPERATIONS = _OWNERSHIP_DDL["v3_worker_operations"]
 _OWNERSHIP_DDL["v3_worker_operations"] = (
@@ -79,14 +91,20 @@ class V3Store:
         self._validate_legacy_store()
         marker = self.db.execute("SELECT value FROM meta WHERE key='v3' ").fetchone()
         present = dict(self.db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' AND name GLOB 'v3_*'"))
-        version = f"4/{self.repository_id}"
+        version = f"6/{self.repository_id}"
+        pinned_profile = f"5/{self.repository_id}"
+        earlier = f"4/{self.repository_id}"
         draft = f"3/{self.repository_id}"
         beta4 = f"2/{self.repository_id}"
         beta1 = f"1/{self.repository_id}"
-        complete_schema = _DDL | _OWNERSHIP_DDL
+        previous_schema = _DDL | _OWNERSHIP_DDL
+        profile_schema = previous_schema | {"v3_session_profiles": _SESSION_PROFILES_DDL}
+        complete_schema = profile_schema | {"v3_assignment_scopes": _ASSIGNMENT_SCOPE_DDL}
         known_schemas = {
             version: complete_schema,
-            draft: complete_schema | {"v3_worker_operations": _DRAFT_OPERATIONS},
+            pinned_profile: profile_schema,
+            earlier: previous_schema,
+            draft: previous_schema | {"v3_worker_operations": _DRAFT_OPERATIONS},
             beta4: _DDL,
             beta1: {name: ddl for name, ddl in _DDL.items() if name not in {"v3_turns", "v3_questions"}},
         }
@@ -371,7 +389,7 @@ class V3Store:
                 "state": row["state"], "workspace_id": row["workspace_id"]}
 
     def bind_session(self, *, assignment_id, session_id, role, thread_id, workflow_digest,
-                     expected_intent):
+                     expected_intent, role_digest=None):
         """Commit observed worker thread identity and clear its create reservation."""
         with self._transaction_if_needed():
             assignment = self.assignment_record(assignment_id)
@@ -382,7 +400,7 @@ class V3Store:
                     or expected_intent.split(":", 1)[1] != assignment_id):
                 raise StoreError("V3 intent is not the assignment thread start")
             self.create_session(session_id=session_id, assignment_id=assignment_id, role=role,
-                                thread_id=thread_id, workflow_digest=workflow_digest)
+                                thread_id=thread_id, workflow_digest=workflow_digest, role_digest=role_digest)
             self.db.execute(
                 "UPDATE v3_assignments SET effect_intent=NULL,state='queued',updated_at=? "
                 "WHERE assignment_id=? AND effect_intent=?",
@@ -592,6 +610,24 @@ class V3Store:
         )
         return cursor.rowcount == 1
 
+    @staticmethod
+    def repository_scope(registration):
+        return json.dumps([
+            registration.repository_id, registration.canonical_remote, registration.provider_id,
+            registration.access_ceiling, str(registration.credential_file) if registration.credential_file else None,
+        ], separators=(",", ":"), ensure_ascii=True)
+
+    def bind_assignment_scope(self, assignment_id, registration):
+        self.db.execute("INSERT INTO v3_assignment_scopes VALUES (?,?)",
+                        (assignment_id, self.repository_scope(registration)))
+
+    def matches_assignment_scope(self, assignment_id, registration):
+        if registration is None:
+            return False
+        row = self.db.execute("SELECT repository_scope FROM v3_assignment_scopes WHERE assignment_id=?",
+                              (assignment_id,)).fetchone()
+        return row is not None and row["repository_scope"] == self.repository_scope(registration)
+
     def assignment_record(self, assignment_id):
         return self.db.execute("SELECT * FROM v3_assignments WHERE assignment_id=?", (assignment_id,)).fetchone()
 
@@ -613,14 +649,26 @@ class V3Store:
             (assignment_id, after, limit + 1),
         ).fetchall()
 
-    def create_session(self, *, session_id, assignment_id, role, thread_id, workflow_digest):
+    def create_session(self, *, session_id, assignment_id, role, thread_id, workflow_digest, role_digest=None):
         """Persist the complete worker binding before any turn is dispatched."""
         if not re.fullmatch(r"[0-9a-f]{64}", workflow_digest):
             raise ValueError("invalid workflow digest")
+        if role_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", role_digest):
+            raise ValueError("invalid effective role digest")
         self.db.execute(
             "INSERT INTO v3_sessions VALUES(?,?,?,?,?,?,?)",
             (session_id, assignment_id, role, thread_id, None, "idle", workflow_digest),
         )
+
+        if role_digest is not None:
+            self.db.execute("INSERT INTO v3_session_profiles VALUES (?,?)", (session_id, role_digest))
+
+    def session_role_digest(self, assignment_id, thread_id):
+        row = self.db.execute(
+            "SELECT p.role_digest FROM v3_sessions s JOIN v3_session_profiles p USING(session_id) "
+            "WHERE s.assignment_id=? AND s.thread_id=?", (assignment_id, thread_id),
+        ).fetchone()
+        return None if row is None else row[0]
 
     def session_record(self, session_id):
         return self.db.execute("SELECT * FROM v3_sessions WHERE session_id=?", (session_id,)).fetchone()
@@ -857,6 +905,9 @@ class WorkerOperationStore:
 
     def reserve(self, operation_id, assignment_id, generation, request_digest):
         """Persist the operation before invoking the runner."""
+        from .limits_v3 import MIB, verify_storage_budget
+
+        verify_storage_budget(self.directory, 4096 * MIB, reserve=2 * MIB)
         with _Transaction(self.db):
             self._verify_generation(assignment_id, generation, establish=True)
             status, response = self.status(operation_id, assignment_id, generation, request_digest)

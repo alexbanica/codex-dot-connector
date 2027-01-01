@@ -56,7 +56,7 @@ class QueueEndpoint(BaseHTTPRequestHandler):
         elif path == "/user":
             self.reply({"id": 99})
         elif path == "/repos/owner/queue/issues":
-            self.reply([self.issue(number) for number in (1, 2, 20)
+            self.reply([self.issue(number) for number in (1, 2, 3, 4, 20)
                         if (ROOT / f"command-{number}.json").exists()])
         elif path.endswith("/comments"):
             number = int(path.split("/")[-2])

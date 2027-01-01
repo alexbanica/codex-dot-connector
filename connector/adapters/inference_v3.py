@@ -214,6 +214,37 @@ def install_inference_egress_policy(inference_uid, gateway_port):
                 raise InferenceBridgeError("cannot enforce inference egress policy") from error
 
 
+
+def _guard_provider_storage(home, command):
+    """Bound provider state growth under the inference UID."""
+    import resource
+    from pathlib import Path
+
+    from .limits_v3 import INFERENCE_DISK_MIB, MIB, verify_storage_budget
+
+    limit = INFERENCE_DISK_MIB * MIB
+    home = Path(home)
+    verify_storage_budget(home, limit, reserve=MIB)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+    launcher = (
+        "import ctypes, os, signal, sys; "
+        "parent = int(sys.argv[1]); "
+        "rc = ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0); "
+        "sys.exit(1) if rc or os.getppid() != parent else None; "
+        "os.execv(sys.argv[2], sys.argv[2:])"
+    )
+    child = subprocess.Popen([sys.executable, "-IB", "-c", launcher, str(os.getpid()), *command])
+    try:
+        while True:
+            try:
+                return child.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                verify_storage_budget(home, limit)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)
+
 def start_controller_inference(*, inference_uid, inference_gid, home, workspace, gateway_port):
     """Start the pinned process under its dedicated identity after egress setup."""
     if (type(inference_uid) is not int or type(inference_gid) is not int
@@ -242,8 +273,15 @@ if any(workspace.iterdir()) or config.is_symlink() or config.exists():
         "HTTP_PROXY": f"http://127.0.0.1:{gateway_port}",
     }
     def launch_command(command):
-        launcher = "import os, sys; os.chdir(sys.argv[1]); os.execv(sys.argv[2], sys.argv[2:])"
-        return [sys.executable, "-IB", "-c", launcher, str(workspace), *command]
+        launcher = (
+            "import ctypes, os, signal, sys; "
+            "parent = int(sys.argv[1]); "
+            "libc = ctypes.CDLL(None); "
+            "rc = libc.prctl(1, signal.SIGKILL, 0, 0, 0); "
+            "sys.exit(1) if rc or os.getppid() != parent else None; "
+            "os.chdir(sys.argv[2]); os.execv(sys.argv[3], sys.argv[3:])"
+        )
+        return [sys.executable, "-IB", "-c", launcher, str(os.getpid()), str(workspace), *command]
 
     try:
         subprocess.run(
@@ -258,8 +296,17 @@ if any(workspace.iterdir()) or config.is_symlink() or config.exists():
         )
         if version.stdout.strip() != "codex-cli 0.180.0":
             raise InferenceBridgeError("inference executable does not match the pinned version")
+        from pathlib import Path
+
+        library = str(Path(__file__).resolve().parents[2])
+        monitor = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from connector.adapters.inference_v3 import _guard_provider_storage; "
+            "sys.exit(_guard_provider_storage(sys.argv[2], sys.argv[3:]))"
+        )
         return subprocess.Popen(
-            launch_command(_runtime_command()), env=env, user=inference_uid, group=inference_gid,
+            launch_command([sys.executable, "-IB", "-c", monitor, library, str(home), *_runtime_command()]),
+            env=env, user=inference_uid, group=inference_gid,
             extra_groups=(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             close_fds=True, bufsize=0,
         )

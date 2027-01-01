@@ -194,6 +194,46 @@ class ProjectQueueLifecycleTests(unittest.TestCase):
             self.assertFalse(ledger.global_busy())
         self.assertEqual(sum(call[0] == "turn_start" for call in self.worker_calls), 1)
 
+    def test_unresolved_assignment_fences_distinct_assignment_across_reopen(self):
+        from dataclasses import replace
+        from unittest.mock import Mock, patch
+
+        second = "ffffffff-ffff-4fff-bfff-ffffffffffff"
+        self.config = replace(self.config, grants=(
+            self.config.grants[0], replace(self.config.grants[0], assignment_id=second),
+        ))
+        for issue, identifier in enumerate((self.assignment_id, second), 1):
+            self.add_command(Command(
+                "assign", identifier, role="code-reviewer", repository_id="fixture",
+                revision=self.assignment_commit, instruction="Inspect the pinned snapshot.",
+            ), issue)
+        original = self.worker.request
+
+        def lost_turn_ack(assignment_id, workspace_id, operation, payload):
+            if operation in {"turn_start", "turn_reconcile"}:
+                self.worker_calls.append((operation, dict(payload)))
+                raise OSError("fixture keeps the first turn uncertain")
+            return original(assignment_id, workspace_id, operation, payload)
+
+        self.worker.request = lost_turn_ack
+        fetch = Mock(wraps=self.broker.prepare)
+        with patch.object(self.broker, "prepare", fetch):
+            self.lifecycle.poll()
+            reopened = Store(self.store.path)
+            try:
+                ledger = V3Store(reopened, 7)
+                lifecycle = ProjectLifecycle(ledger, self.queue, self.broker, self.worker,
+                                             lambda: self.config, self.stop_event)
+                lifecycle.poll()
+                first = ledger.assignment_record(self.assignment_id)
+                self.assertEqual(first["state"], "uncertain")
+                self.assertEqual(ledger.assignment_record(second)["state"], "queued")
+                self.assertIsNone(ledger.assignment_record(second)["effect_intent"])
+                fetch.assert_called_once_with(self.assignment_id, "fixture", self.assignment_commit)
+                self.assertEqual(sum(name == "turn_start" for name, _ in self.worker_calls), 1)
+            finally:
+                reopened.close()
+
     def test_queue_assignment_wait_response_and_followup_reuse_session(self):
         assignment = Command(
             "assign", self.assignment_id, role="code-reviewer",
@@ -373,7 +413,7 @@ class ProjectQueueLifecycleTests(unittest.TestCase):
                     endpoint._reader = reader
                     endpoint._channel = ControllerWorkerConnection(left, reader, {os.geteuid(): "worker"}, self.ledger)
                     runtime = ControllerProjectRuntime(
-                        app=app, endpoint=endpoint, workflow_home=workflow, snapshot_root=broker_root / "snapshots",
+                        app=app, endpoint=endpoint, fetcher=fetcher, workflow_home=workflow, snapshot_root=broker_root / "snapshots",
                         evidence_root=root / "evidence", profile_digest="b" * 64,
                         allowed_roles={"explorer": policy.definition_digest},
                         grants={self.assignment_id: ("fixture", revision)}, authorize=lambda *_: True,
@@ -432,6 +472,9 @@ class _FixtureWorker:
 
     def readiness(self, config):
         return {"ready": self.is_ready}
+
+    def prepare_execution(self, assignment_id, workspace_id, role):
+        pass
 
     def request(self, assignment_id, workspace_id, operation, payload):
         self.fixture.worker_calls.append((operation, dict(payload)))

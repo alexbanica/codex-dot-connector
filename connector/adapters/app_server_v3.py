@@ -338,6 +338,7 @@ class V3RoleSession:
         durable_turn = next((turn for turn in turns if isinstance(turn, dict) and turn.get("id") == turn_id), None)
         if durable_turn is None:
             raise AppServerError("durable V3 thread or turn binding is unavailable")
+        self._verify_runtime_controls(timeout)
         result = self.server.request("thread/resume", {
             "threadId": thread_id, "cwd": str(self.workspace), "model": self.policy.model,
             "environments": [],
@@ -360,8 +361,9 @@ class V3RoleSession:
         self.server._require_read_only(result)
         resumed = result.get("thread") if isinstance(result, dict) else None
         resumed_id = resumed.get("id") if isinstance(resumed, dict) else None
-        if resumed_id != thread_id:
-            raise AppServerError("app-server resumed a different V3 thread")
+        if (resumed_id != thread_id or result.get("model") != self.policy.model
+                or result.get("reasoningEffort") != self.policy.reasoning_effort):
+            raise AppServerError("app-server resumed a different V3 thread or role profile")
         self.thread_id = thread_id
         self.turn_id = turn_id
         self.output_schema = output_schema

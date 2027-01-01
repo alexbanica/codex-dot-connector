@@ -241,7 +241,10 @@ class ControllerWorkerConnection:
         binding = (assignment_id, self.worker_id, self.incarnation_id, generation, operation_id)
         new, receipt = owner.reserve_worker_operation(*binding, worker_operation_digest(payload), tool_turn=tool_turn)
         if receipt is not None:
-            return json.loads(receipt)
+            result = json.loads(receipt)
+            if tool_turn is not None:
+                self._validate_tool_receipt(assignment_id, payload, result)
+            return result
         frame = {
             "version": WORKER_PROTOCOL_VERSION, "kind": "request" if new else "status",
             "assignment_id": assignment_id, "worker_id": self.worker_id,
@@ -254,8 +257,24 @@ class ControllerWorkerConnection:
                 or not isinstance(evidence["result"], dict)):
             raise V3IPCError("worker operation outcome is unverified")
         result = evidence["result"]
+        if tool_turn is not None:
+            self._validate_tool_receipt(assignment_id, payload, result)
         owner.record_worker_response(*binding, json.dumps(result, ensure_ascii=True, allow_nan=False))
         return result
+
+
+    @staticmethod
+    def _validate_tool_receipt(assignment_id, request, receipt):
+        if receipt == {"error": "tool_refused"}:
+            return
+        expected = {"assignment_id": assignment_id, **{
+            key: request[key] for key in ("workspace_id", "thread_id", "turn_id", "call_id", "tool")
+        }}
+        if (not isinstance(receipt, dict) or set(receipt) != expected.keys() | {"result"}
+                or any(receipt[key] != value for key, value in expected.items())
+                or not isinstance(receipt["result"], dict)
+                or receipt["result"].get("snapshot_id") != request["workspace_id"]):
+            raise V3IPCError("worker result does not match the tool operation")
 
 
 class WorkerEndpoint:
@@ -371,7 +390,7 @@ class WorkerEndpoint:
 
     def forward_tool(self, assignment_id, operation_id, payload, *, worker_ready):
         """Use a separate ledger connection for an app-server reader thread."""
-        from .store import Store
+        from .store import Store, StoreError
         from .store_v3 import V3Store
 
         with self._exchange_lock:
@@ -393,6 +412,8 @@ class WorkerEndpoint:
             except (OSError, V3IPCError):
                 self._close_channel()
                 raise
+            except StoreError as error:
+                raise V3IPCError("worker ledger refused the tool operation") from error
             finally:
                 store.close()
 

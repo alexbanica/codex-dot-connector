@@ -140,6 +140,7 @@ class AssignmentQueryTests(unittest.TestCase):
             assignment_id=self.assignment_id, issue_number=5, grant_id=self.assignment_id,
             grant_revision=self.revision, repository_id="fixture", starting_commit=self.commit, role="explorer",
         )
+        self.ledger.bind_assignment_scope(self.assignment_id, self.registration)
         self.queries = AssignmentQueries(self.ledger, lambda: self.current[0])
         self.Candidate, self.Command, self.uuid4 = Candidate, Command, uuid4
 
@@ -157,6 +158,24 @@ class AssignmentQueryTests(unittest.TestCase):
         stranger = replace(query, author_id=8)
         with self.assertRaisesRegex(DecisionRejected, "assignment_unavailable"):
             self.queries.answer(stranger)
+
+    def test_canonical_repository_change_after_reopen_cannot_disclose_existing_assignment(self):
+        from connector.adapters.store import Store
+        from connector.adapters.store_v3 import V3Store
+        from connector.application.orchestration_v3 import AssignmentQueries, DecisionRejected
+
+        changed = replace(self.registration, canonical_remote="https://github.com/example-org/fork", provider_id="456")
+        self.current[0] = replace(self.current[0], repositories=(changed,))
+        reopened = Store(self.store.path)
+        try:
+            queries = AssignmentQueries(V3Store(reopened, 7), lambda: self.current[0])
+            candidate = self.Candidate(6, command=self.Command(
+                "inspect", str(self.uuid4()), assignment_id=self.assignment_id,
+            ), author_id=4, app_id=9)
+            with self.assertRaisesRegex(DecisionRejected, "assignment_repository_binding_changed"):
+                queries.answer(candidate)
+        finally:
+            reopened.close()
 
     def test_cursor_is_bound_to_query_scope_and_authorized_owner(self):
         from connector.application.orchestration_v3 import DecisionRejected

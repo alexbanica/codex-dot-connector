@@ -159,30 +159,17 @@ class AppServer:
             except OSError:
                 pass
         try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            process.terminate()
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        if process.stdout is not None:
-            process.stdout.close()
-
-
-def _inspection(
-    state: str,
-    turn_id: str | None,
-    *,
-    completed: bool = False,
-    marker_verified: bool = False,
-    reason: str | None = None,
-) -> dict[str, Any]:
-    return {
-        "state": state,
-        "turn_id": turn_id,
-        "completed": completed,
-        "marker_verified": marker_verified,
-        "reason": reason,
-    }
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+        except (PermissionError, subprocess.TimeoutExpired) as error:
+            raise AppServerError("inference requires supervisor teardown") from error
+        finally:
+            if process.stdout is not None:
+                process.stdout.close()

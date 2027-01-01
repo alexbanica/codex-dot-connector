@@ -13,10 +13,25 @@ effective cgroup bounds, peak usage and credential isolation.
 2. Copy `config.example.toml` to an operator-owned configuration file and fill
    the exact private queue, reporter, allowed users and Apps, immutable cutoff,
    workflow and role digests, provider hosts and read-only grants.
-3. Stage the exact pinned workflow source with the bounded
-   `python -m connector stage-v3-workflow` operator command. Make the resulting
-   workflow bundle readable by controller UID 12001 and mount it read-only.
-4. Give the controller the GitHub queue token and private repository authorization
+3. Stage the pinned workflow in a separate bounded provisioning container.
+   Supply an exact Git checkout readable and trusted by UID 12001, a configuration
+   readable by that UID, and an empty output directory owned by UID 12001 with
+   mode 0700. Use the same candidate image that will run the controller:
+
+   ```sh
+   docker run --rm --network none --read-only --cap-drop ALL \
+     --security-opt no-new-privileges:true --user 12001:12000 \
+     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+     --mount "type=bind,src=$CONNECTOR_WORKFLOW_SOURCE,dst=/run/v3-workflow-source,readonly" \
+     --mount "type=bind,src=$CONNECTOR_CONFIG,dst=/etc/connector/config.toml,readonly" \
+     --mount "type=bind,src=$CONNECTOR_WORKFLOW_DIR,dst=/var/lib/connector-v3-workflow" \
+     --entrypoint python "$CONNECTOR_IMAGE" -m connector stage-v3-workflow
+   ```
+
+   The container exits after verifying the output. Mount the staged directory
+   read-only for normal operation. Never stage over an existing bundle.
+4. Give the controller the GitHub queue token in a regular file owned by root
+   or UID 12001 with mode 0400 or 0600, and private repository authorization
    header files under `/run/secrets/v3-repositories`. Keep repository files
    readable by UID 12001 only. Provision the private provider home at
    `/var/lib/codex-v3` for inference UID/GID 12005, with directory mode 0700 and a
@@ -52,8 +67,13 @@ A replacement worker must retain its private journal and use the same verified
 identity. A controller restart checks its saved provider session and both sides'
 operation receipts. Hold unknown effects for explicit disposition. Restore the
 archived image and state under paused polling when rolling back. Resume polling
-only after a rehearsal on copied state demonstrates exclusion of historical,
-edited and already-consumed commands. Preserve beta5 audit evidence separately.
+only after a rehearsal with the exact archived image and a copy of the archived
+state proves that same-queue admission excludes historical, edited and
+post-snapshot consumed commands. A separately authorized empty queue with
+matching provenance and grants is an alternative if the archived image supports
+it. Do not copy commands to that queue. If neither route is proven, keep polling
+paused and use the archived deployment for audit and recovery only. Preserve
+beta5 audit evidence separately.
 
 Stop in controller-first order when quiescing; retain state and credential
 volumes.
@@ -94,6 +114,34 @@ worker socket. The worker had no readable credentials and used loopback-only
 networking. The controller restart check covered a completed assignment. Exact
 provider resume and interruption of an in-flight turn remain unverified.
 
+## Final candidate local acceptance
+
+The final correction batch passed 125 tests on Python 3.13 and compiled
+`connector` and `tests`. Independent code and contract reviews checked the
+complete predecessor diff and followed up on recovery and deployment findings.
+The coverage audit traced retired V1/V2 routes, subprocesses and protocol
+fixtures against retained V3 coverage. It could not reconstruct the exact
+uncommitted tree reported as 214 tests. The replacement regression covers
+single-slot exclusion across ledger reopen with two distinct assignments.
+
+The local amd64 candidate image was
+`sha256:bfd20138efeb4b41d986b64fe91ec19cada9224443e8d1aa8b7c53a6b1fd7372`,
+built over connector parent `e8f151fc89d1e800507f73a5574e6b7dfd88f95e`.
+The connector and Docker binary diff SHA-256 was
+`45d0e12e44ddf26486c589c74ac3c04999707056fb5f8e0f5df52e58d6aa34ae`.
+The two disposable services were recreated while the first turn awaited a
+reply. The reply used the same saved thread and effective Explorer pin,
+then cited `README.md:1` at fixture Git commit
+`4f6b8e3d71d67a9b0891923462c2050f70f0eb74`. A held third turn was interrupted
+by the controller while the worker was stopped. The local provider recorded
+`interrupted` and the controller recorded the policy outcome as `blocked`.
+Exactly three turns were recorded, and the historical issue remained
+`pre_cutover`.
+
+The provider monitor measures its persistent directory and stops inference
+when the configured budget is exceeded. This is separate from backing volume
+quota and live platform enforcement.
+
 ## Native ARM64 and live Swarm acceptance
 
 Local amd64 validation does not complete deployment acceptance. Before a live
@@ -105,3 +153,52 @@ the exact deployed image, configuration and state identities with the results.
 No native ARM64 image or digest, live Swarm acceptance, real provider
 credentials, or Pi changes were present in the recorded run. Publication and
 deployment remain pending separate authorization and evidence.
+
+## RpiInfrastructure handoff
+
+The reference downstream checkout is
+`fa5a8cf61a866baf445d04964bf3ceb8a9e4b000`. It remains on the archived
+runtime configuration. Apply the contract below only through an authorized
+downstream change and deploy from the verified ARM64 manifest digest.
+
+- In `docker-compose.yml`, place exactly one controller and one credential-free
+  worker on the same designated Pi. Use the same candidate image by digest.
+  Run `python -m connector run` and `python -m connector.worker`. Set hard limits
+  of 2 GiB and 6 GiB including subprocesses. Retain bounded CPU, PID, scratch
+  and persistent capacity. Verify effective cgroups instead of relying on
+  rendered limits alone.
+- In `ansible/services/codex_dot_controller/service.yml` and its
+  `files/configs/codex-dot/config.toml`, provision supervisor UID/GID
+  12001/12000, worker UID/GID 12004/12000, and inference UID/GID 12005/12005.
+  Share only the local IPC directory at `/run/codex-dot-native` (controller
+  owned, group 12000, mode 2750). Keep the worker mount read-only and deny
+  worker Internet socket creation and external routing. No credentials,
+  provider state or queue configuration are mounted on the worker.
+- The controller mounts queue and repository credentials and owns the verified
+  Git acquisition path. Its inference subprocess can read only its own
+  provider state and uses the controller's allowlisted HTTPS gateway. Verify
+  separate credential scopes and denial of direct egress in the effective
+  Swarm task. A Compose capability or isolation check does not establish
+  support in Swarm. Failed enforcement blocks admission.
+- In `scripts/swarm_deployment/service_resources.py`, use the controller-side
+  private provider home at `/var/lib/codex-v3` for inference state. The worker
+  journal lives at `/var/lib/connector-tools`, affine to the worker identity and
+  retained across task replacement. Preserve archived launcher, IPC, probe,
+  ledger, outbox, sessions and volume bindings in the rollback inventory before
+  removing superseded deployment references. Update `docs/codex-dot-swarm.md`
+  with the staged validation and rollback evidence.
+
+Explorer pins for the verified workflow bundle:
+
+| Input | Value |
+| --- | --- |
+| Workflow Git revision | `e1720426a27e48b0df4a8aeab7303522886d29a9` |
+| Staged workflow SHA-256 | `e5c72d872de2da7bf21026c0e0b97a5919b6e7b536fac24a9cf9f15f930b921c` |
+| Native Explorer TOML SHA-256 | `69509e42955b8a61dcce38e526cc6464c91019a265aee583d49b0e6db8b1e26d` |
+| Effective beta5 Explorer SHA-256 | `48e7e8e2b75749e22c486119a12c6db8ee62af68a73f5434ae1d3ff13554bb45` |
+| Model, reasoning effort and sandbox | `gpt-6-luna`, `high`, `read-only` |
+
+Configure the effective digest under `v3.role_profiles`. Startup verifies the
+staged inventory and effective digest. A resumed session needs the original
+effective role binding as well as the same durable thread and turn. Hold a
+session whose prior effective role cannot be established.

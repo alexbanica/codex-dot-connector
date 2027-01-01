@@ -238,6 +238,7 @@ def admit_assignment(ledger, candidate, config, queued_count):
             repository_id=grant.repository_id, starting_commit=grant.starting_commit,
             role=command.role,
         )
+        ledger.bind_assignment_scope(command.command_id, config.repository_map[grant.repository_id])
     return True
 
 
@@ -250,6 +251,7 @@ class AssignmentQueries:
     def __init__(self, ledger, current_config):
         self.ledger = ledger
         self.current_config = current_config
+        self.bound_repositories = current_config().repository_map
         self._cursors = {}
 
     def _authorize(self, assignment, candidate):
@@ -258,7 +260,13 @@ class AssignmentQueries:
         original = self.ledger.assignment_origin(assignment["assignment_id"])
         if original is None:
             raise DecisionRejected("assignment_unavailable")
-        return match_current_access(original, candidate, self.current_config(),
+        current = self.current_config()
+        repository_id = assignment["repository_id"]
+        registration = current.repository_map.get(repository_id)
+        if (registration != self.bound_repositories.get(repository_id)
+                or not self.ledger.matches_assignment_scope(assignment["assignment_id"], registration)):
+            raise DecisionRejected("assignment_repository_binding_changed")
+        return match_current_access(original, candidate, current,
                                     recorded_grant_revision=assignment["grant_revision"])
 
     @staticmethod
@@ -392,7 +400,11 @@ class ProjectLifecycle:
             self._reply(candidate, "unavailable")
             return
         try:
-            admit_assignment(self.ledger, candidate, self.current_config(), self.ledger.queued_count)
+            current = self.current_config()
+            repository_id = candidate.command.repository_id
+            if current.repository_map.get(repository_id) != self.bound_profile.repository_map.get(repository_id):
+                raise DecisionRejected("assignment_repository_binding_changed")
+            admit_assignment(self.ledger, candidate, current, self.ledger.queued_count)
         except DecisionRejected:
             self._reply(candidate, "unavailable")
 
@@ -501,6 +513,11 @@ class ProjectLifecycle:
             self._authority(candidate, assignment)
         except DecisionRejected:
             return
+        try:
+            self.worker.prepare_execution(identifier, snapshot.workspace_id, assignment["owner_role"])
+            self._authority(candidate, assignment)
+        except (OSError, RuntimeError, ValueError):
+            return
         with self.ledger.transaction():
             self.ledger.set_workspace(identifier, snapshot.workspace_id)
             intent = self.ledger.reserve_operation(candidate, identifier, None, "thread_start")
@@ -515,6 +532,7 @@ class ProjectLifecycle:
         self.ledger.bind_session(
             assignment_id=identifier, session_id=self._session_identifier(identifier), role=assignment["owner_role"],
             thread_id=thread_id, workflow_digest=config.workflow_bundle_sha256, expected_intent=intent,
+            role_digest=reply["role_digest"],
         )
         self._start_turn(self.ledger.assignment_record(identifier),
                          self.ledger.session_record(self._session_identifier(identifier)),
@@ -528,6 +546,15 @@ class ProjectLifecycle:
         raw = sha256(f"codex-dot-v3/session/{assignment_id}".encode()).digest()[:16]
         return str(UUID(bytes=raw, version=4))
 
+    def _session_profile_current(self, assignment, session):
+        profile = self.current_config()
+        role = profile.role_profile_map.get(assignment["owner_role"])
+        return (
+            role is not None and session["workflow_digest"] == profile.workflow_bundle_sha256
+            and self.ledger.session_role_digest(assignment["assignment_id"], session["thread_id"])
+            == role.definition_sha256
+        )
+
     def _continue(self, candidate):
         command = candidate.command
         assignment = self.ledger.assignment_record(command.assignment_id)
@@ -539,7 +566,7 @@ class ProjectLifecycle:
         sessions = self.ledger.assignment_sessions(command.assignment_id, limit=1)
         session = sessions[0] if sessions else None
         if (session is None or session["session_id"] != command.session_id
-                or session["workflow_digest"] != self.current_config().workflow_bundle_sha256
+                or not self._session_profile_current(assignment, session)
                 or (command.kind == "followup" and (session["state"] != "idle"
                     or assignment["state"] != "completed"))
                 or (command.kind == "respond" and (session["state"] != "waiting"
@@ -554,11 +581,18 @@ class ProjectLifecycle:
         if not self._ready() or self.stop_event.is_set():
             return
         try:
+            if not self._session_profile_current(assignment, session):
+                return
             self._authority(candidate, assignment)
         except DecisionRejected:
             return
         command = candidate.command
         identifier, session_id = assignment["assignment_id"], session["session_id"]
+        try:
+            self.worker.prepare_execution(identifier, assignment["workspace_id"], assignment["owner_role"])
+            self._authority(candidate, assignment)
+        except (OSError, RuntimeError, ValueError):
+            return
         dispatch_id = str(uuid4())
         instruction = command.instruction or ""
         with self.ledger.transaction():
@@ -644,7 +678,7 @@ class ProjectLifecycle:
             except DecisionRejected:
                 authorized = False
             else:
-                authorized = session["workflow_digest"] == self.current_config().workflow_bundle_sha256
+                authorized = self._session_profile_current(assignment, session)
             started = datetime.fromisoformat(turn["created_at"].replace("Z", "+00:00"))
             over_time = (datetime.now(UTC) - started).total_seconds() >= self.current_config().runtime_limit_seconds
             if not pending and (not authorized or over_time):
@@ -716,7 +750,7 @@ class ProjectLifecycle:
                 self.ledger.bind_session(
                     assignment_id=identifier, session_id=session_id, role=assignment["owner_role"],
                     thread_id=thread_id, workflow_digest=self.bound_profile.workflow_bundle_sha256,
-                    expected_intent=intent,
+                    expected_intent=intent, role_digest=receipt["role_digest"],
                 )
                 return
             session = self.ledger.session_record(session_id)

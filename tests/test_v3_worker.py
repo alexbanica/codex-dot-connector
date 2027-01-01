@@ -2,6 +2,7 @@ import tempfile,unittest
 from pathlib import Path
 from connector.adapters.app_server_v3 import load_role_policy
 from connector.adapters.app_server import AppServerError
+from connector.adapters.inference_v3 import _DISABLED_FEATURES
 class Role(unittest.TestCase):
  def test_role_identity_and_sandbox(self):
   with tempfile.TemporaryDirectory() as d:
@@ -111,7 +112,10 @@ class DynamicToolTests(unittest.TestCase):
      server=Mock(workspace=workspace)
      server.request.side_effect=[
       {'thread':{'id':'thread_1','turns':[{'id':'turn_1','status':'completed','items':items}]}},
-      {'thread':{'id':'thread_1'}},
+      {'config': {'features': dict.fromkeys(_DISABLED_FEATURES, False), 'mcp_servers': {},
+                  'plugins': {}, 'web_search': 'disabled', 'apps': None,
+                  'tools': {'experimental_request_user_input': {'enabled': False}}}},
+      {'thread':{'id':'thread_1'}, 'model':'model', 'reasoningEffort':'high'},
       {'thread':{'id':'thread_1','turns':[{'id':'turn_1','status':'completed','items':items}]}},
      ]
      session=V3RoleSession(server,workspace,policy,isolation_verified=True,
@@ -159,13 +163,17 @@ class DynamicToolTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as temporary:
    workspace=Path(temporary)
    server=Mock(workspace=workspace)
+   from connector.adapters.inference_v3 import _DISABLED_FEATURES
    server.request.side_effect=[
     {'thread':{'id':'thread_1','turns':[{'id':'turn_1','items':[]}]}},
-    {'thread':{'id':'thread_1'}},
+    {'config': {'features': dict.fromkeys(_DISABLED_FEATURES, False), 'mcp_servers': {},
+                'plugins': {}, 'web_search': 'disabled', 'apps': None,
+                'tools': {'experimental_request_user_input': {'enabled': False}}}},
+    {'thread':{'id':'thread_1'}, 'model':'model', 'reasoningEffort':'high'},
    ]
    session=V3RoleSession(server,workspace,RolePolicy('developer','model','high','rules','0'*64),isolation_verified=True)
    self.assertEqual(session.resume('thread_1','turn_1','0'*64,1),'thread_1')
-   params=server.request.call_args_list[1].args[1]
+   params=server.request.call_args_list[2].args[1]
    self.assertEqual(params['threadId'],'thread_1')
    self.assertEqual(params['threadId'],'thread_1')
 

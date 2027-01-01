@@ -346,3 +346,17 @@ with left, right:
     assert right.recv(2) == b"ok"
 """
         subprocess.run([sys.executable, "-c", script], check=True, timeout=5)
+
+
+class PersistentStorageBudgetTests(unittest.TestCase):
+    def test_budget_counts_existing_state_and_reserves_write_headroom(self):
+        import tempfile
+
+        from connector.adapters.limits_v3 import verify_storage_budget
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "journal").write_bytes(b"x" * 8192)
+            verify_storage_budget(root, 32768, reserve=4096)
+            with self.assertRaises(OSError):
+                verify_storage_budget(root, 8192, reserve=4096)

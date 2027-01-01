@@ -79,7 +79,7 @@ class StoreV3Tests(unittest.TestCase):
         command = Command("assignments", str(uuid4()))
         self.v3.claim(Candidate(5, command=command), grant_id="g", grant_revision="r1")
         event = self.v3.emit_reply(5, command, "accepted", items=[])
-        for name in ("v3_issue_origins", "v3_worker_operations", "v3_ownership", "v3_worker_bindings"):
+        for name in ("v3_assignment_scopes", "v3_session_profiles", "v3_issue_origins", "v3_worker_operations", "v3_ownership", "v3_worker_bindings"):
             self.v3.db.execute(f"DROP TABLE {name}")
         self.v3.db.execute("DROP TABLE v3_questions")
         self.v3.db.execute("DROP TABLE v3_turns")
@@ -92,14 +92,14 @@ class StoreV3Tests(unittest.TestCase):
         self.v3.db.execute("UPDATE meta SET value='1/7' WHERE key='v3'")
         migrated = V3Store(self.store, 7)
         self.assertEqual(migrated.pending_events()[0]["event_id"], event)
-        self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "4/7")
+        self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "6/7")
         self.assertEqual(migrated.db.execute("SELECT COUNT(*) FROM v3_questions").fetchone()[0], 0)
 
     def test_beta4_backup_migrates_without_mutating_the_original(self):
         command = Command("assignments", str(uuid4()))
         self.v3.claim(Candidate(5, command=command), grant_id="g", grant_revision="r1")
         event = self.v3.emit_reply(5, command, "accepted", items=[])
-        for name in ("v3_issue_origins", "v3_worker_operations", "v3_ownership", "v3_worker_bindings"):
+        for name in ("v3_assignment_scopes", "v3_session_profiles", "v3_issue_origins", "v3_worker_operations", "v3_ownership", "v3_worker_bindings"):
             self.v3.db.execute(f"DROP TABLE {name}")
         self.v3.db.execute("UPDATE meta SET value='2/7' WHERE key='v3'")
         copy_path = self.path.with_name("copied.sqlite")
@@ -113,7 +113,7 @@ class StoreV3Tests(unittest.TestCase):
         try:
             migrated = V3Store(copied_store, 7)
             self.assertEqual(migrated.pending_events()[0]["event_id"], event)
-            self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "4/7")
+            self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "6/7")
             self.assertEqual(migrated.db.execute("PRAGMA foreign_key_check").fetchall(), [])
         finally:
             copied_store.close()

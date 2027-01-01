@@ -11,10 +11,10 @@
   inspection outcome, issue candidate and status event objects with their rules.
 - `connector/adapters/` translates SQLite records, GitHub payloads, Unix socket
   messages and Codex app-server protocol data at I/O boundaries.
-- `connector/worker.py` owns the worker CLI and socket server. The app-server
-  adapter runs the fixed isolated probe.
-- `tests/test_controller.py` and `tests/test_integration.py` cover controller
-  lifecycle, local queue fixtures, event delivery and recovery. The other
+- `connector/worker.py` owns the credential-free V3 tool worker entry point.
+  The controller supervises the pinned app-server over stdio.
+- `tests/test_v3_integration.py` covers the controller lifecycle, synthetic
+  queue, event delivery and recovery. The other
   `tests/test_*.py` files cover config, GitHub, protocol, SQLite, subprocess,
   worker and entry points. `tests/fixtures/` contains local fixtures.
 
@@ -23,7 +23,7 @@
 Use Python 3.13 and the standard library for connector runtime dependencies.
 Keep domain types immutable when they represent durable identities or outcomes.
 Pass application dependencies explicitly and convert wire and ledger records in
-adapters. Use `docs/protocol-v1.md` as the V1 issue and comment contract.
+adapters. Use `docs/protocol-v3.md` as the active issue and comment contract.
 
 Preserve the SQLite schema, transaction boundaries and pending outbox records.
 A durable claim binds a job ID to repository and issue identity. Persist the
@@ -56,11 +56,11 @@ python3.13 -m unittest discover -s tests -v
 python3.13 -m compileall -q connector tests
 export CONNECTOR_CONFIG="$(realpath local/config.toml)"
 export GITHUB_TOKEN_FILE="$(realpath local/github-token)"
+export CONNECTOR_WORKFLOW_DIR="$(realpath local/workflow)"
+export CONNECTOR_REPOSITORY_CREDENTIALS="$(realpath local/repository-credentials)"
 export COMPOSE_PROJECT_NAME=codex-dot-test
 docker compose -f docker/compose.yaml config --quiet
 docker compose -f docker/compose.yaml build
-docker compose -f docker/compose.yaml run --rm login
-docker compose -f docker/compose.yaml run --rm --no-deps controller python -m connector initialize
 docker compose -f docker/compose.yaml up -d
 docker compose -f docker/compose.yaml stop controller
 docker compose -f docker/compose.yaml stop worker

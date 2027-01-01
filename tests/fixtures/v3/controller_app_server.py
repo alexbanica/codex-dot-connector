@@ -1,6 +1,8 @@
 """Deterministic stdio provider for the native controller integration fixture."""
 
 import json
+import os
+from pathlib import Path
 
 from connector.adapters.inference_v3 import _DISABLED_FEATURES
 
@@ -9,7 +11,18 @@ def emit(value):
     print(json.dumps(value), flush=True)
 
 
-turns = []
+home = os.environ.get("HOME")
+history = None if home is None else Path(home) / "fixture-turns.json"
+turns = json.loads(history.read_text()) if history is not None and history.is_file() else []
+
+
+def persist():
+    if history is not None:
+        pending = history.with_suffix(".tmp")
+        pending.write_text(json.dumps(turns))
+        pending.replace(history)
+
+
 thread_id = "fixture-native-thread"
 import sys
 
@@ -35,16 +48,29 @@ for raw in sys.stdin:
             "thread": {"id": thread_id}, "model": params["model"], "reasoningEffort": "high",
             "approvalPolicy": "never", "sandbox": {"type": "readOnly"},
         }
+    elif method == "thread/resume":
+        assert params["threadId"] == thread_id and turns
+        reply = {
+            "thread": {"id": thread_id}, "model": params["model"], "reasoningEffort": "high",
+            "approvalPolicy": "never", "sandbox": {"type": "readOnly"},
+        }
+    elif method == "turn/interrupt":
+        assert params["threadId"] == thread_id and params["turnId"] == turns[-1]["id"]
+        turns[-1]["status"] = "interrupted"
+        persist()
+        reply = {}
     elif method == "turn/start":
         assert params["threadId"] == thread_id
         turn = {"id": f"turn-{len(turns) + 1}", "status": "inProgress",
+                "fixture_hold": params["input"][0]["text"] == "Hold this fixture turn until interruption.",
                 "items": [{"type": "userMessage", "clientId": params["clientUserMessageId"]}]}
         turns.append(turn)
+        persist()
         reply = {"turn": {"id": turn["id"]}}
     elif method == "thread/read":
         assert params["threadId"] == thread_id
         turn = turns[-1]
-        if turn["status"] == "inProgress":
+        if turn["status"] == "inProgress" and not turn.get("fixture_hold"):
             if len(turns) == 1:
                 outcome = {"kind": "waiting", "question": "Which file should I verify?"}
             else:
@@ -62,6 +88,7 @@ for raw in sys.stdin:
                            "evidence": [{"path": "README.md", "start_line": 1, "end_line": 1}]}
             turn["items"].append({"type": "agentMessage", "phase": "final_answer", "text": json.dumps(outcome)})
             turn["status"] = "completed"
+            persist()
         reply = {"thread": {"id": thread_id, "turns": turns}}
     else:
         raise RuntimeError(f"unexpected fixture method: {method}")

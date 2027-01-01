@@ -18,10 +18,12 @@ from .adapters.app_server_v3 import (
     V3_OUTCOME_SCHEMA,
     load_beta5_explorer_policy,
 )
-from .adapters.repositories_v3 import RepositoryError, WorkspaceSnapshot, install_transferred_snapshot, snapshot_content_digest
+from .adapters.repositories_v3 import (
+    MAX_SNAPSHOT_BYTES, RepositoryError, WorkspaceSnapshot, install_transferred_snapshot, snapshot_content_digest,
+)
 from .adapters.runner_v3 import ConfinedSnapshotReader, restrict_worker_network
 from .adapters.limits_v3 import (
-    MIB, cgroup_ceilings,
+    MIB, cgroup_ceilings, verify_storage_budget,
 )
 
 _MAX_REQUEST = 24 * 1024
@@ -173,8 +175,8 @@ class ProjectWorker:
                 or data["operation"] not in _ALLOWED_OPERATIONS
                 or not isinstance(data["payload"], dict)):
             raise ValueError("invalid project-worker request")
-        if self.readiness()["ready"] is not True:
-            raise AppServerError("project worker is not ready")
+        if not self._operation_ready(data["operation"]):
+            raise AppServerError("project operation prerequisites are unavailable")
         assignment = data["assignment_id"]
         workspace_id = data["workspace_id"]
         workspace = self._workspace(assignment, workspace_id)
@@ -333,7 +335,8 @@ class ProjectWorker:
         )
         dispatcher, reader = self._open_dispatcher(session, assignment_id, role, workspace, workspace_id)
         try:
-            session.resume(thread_id, turn_id, policy.definition_digest, 30,
+            persisted_digest = self.endpoint.ledger.session_role_digest(assignment_id, thread_id)
+            session.resume(thread_id, turn_id, persisted_digest, 30,
                            output_schema=V3_OUTCOME_SCHEMA)
         except BaseException:
             if reader is not None:
@@ -378,6 +381,7 @@ class TypedToolWorker:
         ).hexdigest()
         if expected != metadata["workspace_id"]:
             raise ValueError("worker snapshot binding mismatch")
+        verify_storage_budget(self.snapshot_root.parent, 4096 * MIB, reserve=MAX_SNAPSHOT_BYTES + 2 * MIB)
         snapshot = install_transferred_snapshot(
             stream, self.snapshot_root, assignment_id=assignment_id,
             repository_id=metadata["repository_id"], revision=metadata["revision"],
@@ -479,10 +483,11 @@ def _worker_isolation():
 class ControllerProjectRuntime(ProjectWorker):
     """Controller-owned provider sessions and worker-only assignment tools."""
 
-    def __init__(self, *, app, endpoint, **settings):
+    def __init__(self, *, app, endpoint, fetcher, **settings):
         super().__init__(**settings)
         self.app = app
         self.endpoint = endpoint
+        self.fetcher = fetcher
         self._transferred = set()
 
     @staticmethod
@@ -506,12 +511,23 @@ class ControllerProjectRuntime(ProjectWorker):
         except (OSError, RuntimeError, ValueError):
             return {"ready": False}
 
+    def _operation_ready(self, operation):
+        if operation in {"thread_reconcile", "turn_reconcile", "turn_inspect", "turn_interrupt"}:
+            return self.app.ready(10)
+        return self.readiness()["ready"] is True
+
+    def prepare_execution(self, assignment_id, workspace_id, role):
+        if role != "explorer" or not self._authorized(assignment_id, role):
+            raise AppServerError("project grant is unavailable")
+        self._prepare_worker_snapshot(assignment_id, workspace_id, role)
+
     def request(self, assignment_id, workspace_id, operation, payload):
+        role = payload.get("role")
         if operation in {"thread_start", "turn_start"}:
-            role = payload.get("role")
-            if role != "explorer" or not self._authorized(assignment_id, role):
-                raise AppServerError("project grant is unavailable")
-            self._prepare_worker_snapshot(assignment_id, workspace_id, role)
+            self.prepare_execution(assignment_id, workspace_id, role)
+        elif (operation == "turn_inspect" and self._authorized(assignment_id, role)
+              and self.endpoint.connected_worker() is not None):
+            self.prepare_execution(assignment_id, workspace_id, role)
         reply = super().request({
             "version": 3, "assignment_id": assignment_id, "workspace_id": workspace_id,
             "operation": operation, "payload": payload,
@@ -580,8 +596,14 @@ class ControllerProjectRuntime(ProjectWorker):
             return
         path = self.snapshot_root / workspace_id
         marker = path.with_name(workspace_id + ".commit")
-        if marker.is_symlink() or not marker.is_file() or marker.read_text(encoding="ascii") != revision:
-            raise AppServerError("controller snapshot commit is unverified")
+        if not path.exists() and not path.is_symlink() and not marker.exists() and not marker.is_symlink():
+            recovered = self.fetcher.prepare(assignment_id, repository_id, revision)
+            if (recovered.workspace_id != workspace_id or recovered.path != path
+                    or recovered.commit != revision or recovered.assignment_id != assignment_id):
+                raise AppServerError("reconstructed snapshot has a different identity")
+        if (marker.is_symlink() or not marker.is_file() or marker.read_text(encoding="ascii") != revision
+                or not self._authorized(assignment_id, role)):
+            raise AppServerError("controller snapshot commit or authority is unverified")
         snapshot = WorkspaceSnapshot(workspace_id, path, revision, repository_id, "read", assignment_id,
                                      snapshot_content_digest(path))
         self.endpoint.transfer_snapshot(snapshot, role=role, worker_ready=self._worker_ready)

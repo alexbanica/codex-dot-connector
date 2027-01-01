@@ -17,6 +17,7 @@ class ProjectExecutionUnavailable(RuntimeError):
 
 def run_project_services(config, token, stop_event, *, store, fetcher, runtime, current_config):
     """Run only the V3 queue and owned provider sessions for the native profile."""
+    from .adapters.limits_v3 import MIB, verify_storage_budget
     from .adapters.queue_v3 import V3Queue
     from .adapters.store_v3 import V3Store
     from .application.orchestration_v3 import ProjectLifecycle
@@ -39,7 +40,8 @@ def run_project_services(config, token, stop_event, *, store, fetcher, runtime, 
 
     lifecycle = ProjectLifecycle(ledger, queue, fetcher, runtime, current_profile, stop_event)
     while not stop_event.is_set():
-        if runtime.app.process is None or runtime.app.process.poll() is not None:
+        verify_storage_budget(config.state_dir, config.v3.disk_limit_mb * MIB, reserve=2 * MIB)
+        if runtime.app.process is None or runtime.app.process.poll() is not None or runtime.app._fatal:
             raise ProjectExecutionUnavailable("controller inference process stopped")
         try:
             lifecycle.poll()
@@ -109,6 +111,8 @@ def run_native(config, token, stop_event, *, current_config):
                             == (config.owner, config.repository, config.repository_id, config.reporter_user_id)
                             and current.v3.enabled and current.v3.queue_cutover == profile.queue_cutover
                             and grant is not None and current.v3.grant_map.get(assignment) == grant
+                            and current.v3.repository_map.get(grant.repository_id)
+                            == profile.repository_map.get(grant.repository_id)
                             and role_name in grant.permitted_roles
                             and current.v3.role_profile_map.get(role_name) == profile.role_profile_map.get(role_name)
                         )
@@ -118,7 +122,7 @@ def run_native(config, token, stop_event, *, current_config):
                         request_timeout=config.request_timeout,
                     ) as endpoint:
                         runtime = ControllerProjectRuntime(
-                            app=app, endpoint=endpoint, workflow_home=workflow, snapshot_root=root / "snapshots",
+                            app=app, endpoint=endpoint, fetcher=fetcher, workflow_home=workflow, snapshot_root=root / "snapshots",
                             evidence_root=config.state_dir / "tool-evidence", profile_digest=profile.workflow_bundle_sha256,
                             workflow_revision=profile.workflow_revision, allowed_roles={"explorer": role.definition_digest},
                             grants={grant.assignment_id: (grant.repository_id, grant.starting_commit)
