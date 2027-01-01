@@ -137,8 +137,6 @@ class ProjectQueueLifecycleTests(unittest.TestCase):
             ),),
             workflow_bundle_sha256="b" * 64,
             role_profiles=(RoleProfileV3("code-reviewer", self.role_digest),),
-            broker_socket_path=Path("/run/codex-dot/repository-broker.sock"),
-            worker_socket_path=Path("/run/codex-dot/worker-v3.sock"),
             max_live_sessions=2,
             max_queue_size=8,
             max_assignments=8,
@@ -183,15 +181,15 @@ class ProjectQueueLifecycleTests(unittest.TestCase):
             return original_request(assignment_id, workspace_id, operation, payload)
 
         self.worker.request = lose_ack
-        self.lifecycle.poll(legacy_busy=False)
+        self.lifecycle.poll()
         self.assertTrue(self.ledger.global_busy())
         self.assertEqual(self.ledger.assignment_record(self.assignment_id)["state"], "uncertain")
         with closing(Store(self.store.path)) as reopened:
             ledger = V3Store(reopened, 7)
             lifecycle = ProjectLifecycle(ledger, self.queue, self.broker, self.worker,
                                          lambda: self.config, self.stop_event)
-            lifecycle.poll(legacy_busy=False)
-            lifecycle.poll(legacy_busy=False)
+            lifecycle.poll()
+            lifecycle.poll()
             self.assertEqual(ledger.assignment_record(self.assignment_id)["state"], "waiting")
             self.assertFalse(ledger.global_busy())
         self.assertEqual(sum(call[0] == "turn_start" for call in self.worker_calls), 1)
@@ -203,11 +201,11 @@ class ProjectQueueLifecycleTests(unittest.TestCase):
             instruction="Inspect the pinned snapshot.",
         )
         self.add_command(assignment, 1)
-        self.lifecycle.poll(legacy_busy=False)
+        self.lifecycle.poll()
         self.assertEqual(self.ledger.assignment_record(self.assignment_id)["state"], "running")
         self.assertEqual([call[0] for call in self.worker_calls], ["thread_start", "turn_start"])
 
-        self.lifecycle.poll(legacy_busy=False)
+        self.lifecycle.poll()
         sessions = self.ledger.assignment_sessions(self.assignment_id, limit=1)
         self.assertEqual(sessions[0]["state"], "waiting")
         self.assertIsNotNone(sessions[0]["correlation_id"])
@@ -220,7 +218,7 @@ class ProjectQueueLifecycleTests(unittest.TestCase):
             instruction="Read the documented evidence line.",
         )
         self.add_command(response, 2)
-        self.lifecycle.poll(legacy_busy=False)
+        self.lifecycle.poll()
         self.assertEqual(self.ledger.assignment_record(self.assignment_id)["state"], "running")
 
         followup = Command(
@@ -228,9 +226,9 @@ class ProjectQueueLifecycleTests(unittest.TestCase):
             session_id=self.session_id, instruction="Check one related file.",
         )
         self.add_command(followup, 3)
-        self.lifecycle.poll(legacy_busy=False)
+        self.lifecycle.poll()
         self.assertEqual(self.ledger.assignment_record(self.assignment_id)["state"], "running")
-        self.lifecycle.poll(legacy_busy=False)
+        self.lifecycle.poll()
 
         turns = [call for call in self.worker_calls if call[0] == "turn_start"]
         self.assertEqual(len(turns), 3, (self.worker_calls, self.issue_bodies, self.ledger.db.execute("select state from v3_assignments").fetchall()))
@@ -253,77 +251,157 @@ class ProjectQueueLifecycleTests(unittest.TestCase):
         )
         self.add_command(command, 1)
         self.worker.is_ready = False
-        self.lifecycle.poll(legacy_busy=False)
+        self.lifecycle.poll()
         self.assertFalse(self.ledger.seen(1))
         self.assertEqual(self.worker_calls, [])
         self.assertIsNone(self.ledger.assignment_record(self.assignment_id))
 
-    def test_controller_entrypoints_drive_queue_through_same_session_followup(self):
-        import threading
+
+
+    def test_native_lifecycle_reads_a_pinned_git_snapshot_after_correlated_reply(self):
+        import json
+        import os
+        import socket
+        import subprocess
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+        from dataclasses import replace
         from unittest.mock import patch
 
-        from connector import controller
-        from connector.config import ControllerConfig
-        from connector.adapters.store_v3 import V3Store as RealV3Store
-
-        assignment = Command(
-            "assign", self.assignment_id, role="code-reviewer",
-            repository_id="fixture", revision=self.assignment_commit,
-            instruction="Inspect the pinned snapshot.",
+        from connector.adapters.app_server_v3 import ControllerAppServer, load_beta5_explorer_policy
+        from connector.adapters.fetch_v3 import LocalRepositoryFetcher
+        from connector.adapters.ipc_v3 import (
+            ControllerWorkerConnection, V3IPCError, WorkerEndpoint, serve_worker_connection,
         )
-        self.add_command(assignment, 1)
-        self.auto_enqueue = True
-        app_config = ControllerConfig(
+        from connector.adapters.repositories_v3 import RepositoryBroker, RepositoryGrant
+        from connector.adapters.store_v3 import WorkerOperationStore
+        from connector.config import ControllerConfig
+        from connector.controller import run_project_services
+        from connector.worker_v3 import ControllerProjectRuntime, TypedToolWorker
+
+        root = Path(self.temp.name)
+        source = root / "git-source"
+        source.mkdir()
+
+        git_environment = {
+            **os.environ,
+            "GIT_AUTHOR_DATE": "2027-01-01T10:00:00Z",
+            "GIT_COMMITTER_DATE": "2027-01-01T10:00:00Z",
+        }
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(source), *args],
+                                           text=True, env=git_environment).strip()
+
+        git("init", "--quiet")
+        (source / "README.md").write_text("verified from the pinned commit\n")
+        git("add", "README.md")
+        git("-c", "user.email=fixture@example.org", "-c", "user.name=Fixture", "commit", "-qm", "fixture")
+        revision = git("rev-parse", "HEAD")
+        workspace, workflow, broker_root = (root / name for name in ("inference", "workflow", "broker"))
+        workspace.mkdir()
+        (workflow / "agents").mkdir(parents=True)
+        explorer = workflow / "agents" / "explorer.toml"
+        explorer.write_text(
+            'name="explorer"\nmodel="fixture"\ndeveloper_instructions="""\n'
+            'Read assigned evidence.\nSuppress routine child commentary.\n"""\n'
+        )
+        policy = load_beta5_explorer_policy(explorer)
+        registration = RepositoryRegistration("fixture", source.as_uri(), "123", frozenset({revision}))
+        grant = replace(self.config.grants[0], starting_commit=revision, permitted_roles=frozenset({"explorer"}))
+        profile = replace(
+            self.config, repositories=(registration,), grants=(grant,),
+            role_profiles=(RoleProfileV3("explorer", policy.definition_digest),),
+            queue_cutover="2027-01-01T10:00:00Z",
+        )
+        config = ControllerConfig(
             owner="owner", repository="queue", repository_id=7, heartbeat_issue=99,
             reporter_user_id=99, allowed_user_ids=frozenset({4}), allowed_app_ids=frozenset({9}),
-            state_dir=self.store.path.parent, socket_path=Path(self.temp.name) / "legacy.sock",
-            poll_seconds=1, v3=self.config,
+            state_dir=root, poll_seconds=1, v3=profile,
         )
+        self.auto_enqueue = True
+        self.add_command(Command("assign", self.assignment_id, role="explorer", repository_id="fixture",
+                                 revision=revision, instruction="Inspect the pinned snapshot."), 1)
+        self.add_command(Command("assignments", str(uuid4())), 20)
+        self.issue_creation = {20: profile.queue_cutover}
+        broker = RepositoryBroker({"fixture": registration}, broker_root, lambda *_: True)
+        fetcher = LocalRepositoryFetcher(broker, {
+            self.assignment_id: RepositoryGrant(self.assignment_id, "fixture", revision, frozenset({"read"}), 1),
+        })
+        (broker_root / "snapshots").mkdir(parents=True)
 
-        class FixtureStopEvent(threading.Event):
-            def __init__(self):
-                super().__init__()
-                self.poll_count = 0
+        def work(peer):
+            worker = TypedToolWorker(root / "worker-snapshots")
+            try:
+                with WorkerOperationStore(root / "worker-state") as journal, peer.makefile("rb") as reader:
+                    with self.assertRaises(V3IPCError):
+                        serve_worker_connection(
+                            peer, reader, worker_id="worker", incarnation_id="fixture-incarnation",
+                            journal=journal, controller_uid=os.geteuid(), invoke=worker.invoke,
+                            accept_snapshot=worker.accept_snapshot,
+                            readiness={"ready": True, "memory_limit_bytes": 6 * 1024**3,
+                                       "process_limit": 64, "cpu_quota_millis": 2000},
+                        )
+            finally:
+                worker.close()
 
-            def wait(self, timeout=None):
-                self.poll_count += 1
-                if self.poll_count >= 8:
-                    self.set()
+        class StopAfterPolls:
+            remaining = 8
+
+            def is_set(self):
+                return self.remaining <= 0
+
+            def wait(self, _timeout):
+                self.remaining -= 1
                 return self.is_set()
 
-        stop = FixtureStopEvent()
-        monotonic_value = [0.0]
-
-        def advance_monotonic():
-            monotonic_value[0] += 2.0
-            return monotonic_value[0]
-
-        def bind_live_ledger(*args, **kwargs):
-            self.ledger = RealV3Store(*args, **kwargs)
-            return self.ledger
-
-        with (
-            patch("connector.controller.RepositoryFetchClient", return_value=self.broker),
-            patch("connector.worker_v3.ProjectWorkerClient", return_value=self.worker),
-            patch("connector.controller.GitHubClient", return_value=self.client),
-            patch("connector.controller.SocketWorker", return_value=_FixtureLegacyWorker()),
-            patch("connector.controller.time.monotonic", side_effect=advance_monotonic),
-            patch("connector.adapters.store_v3.V3Store", side_effect=bind_live_ledger),
-        ):
-            controller.initialize(app_config)
-            controller.run(app_config, "fixture-token", stop)
-
-        self.assertEqual(stop.poll_count, 8)
-        turns = [call for call in self.worker_calls if call[0] == "turn_start"]
-        self.assertEqual(len(turns), 3, (self.worker_calls, self.issue_bodies, ))
-        self.assertEqual({call[1]["thread_id"] for call in turns}, {"thread_1"})
-        reopened = Store(app_config.state_dir / "connector.sqlite3")
+        script = Path(__file__).parent / "fixtures" / "v3" / "controller_app_server.py"
+        environment = {"PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        process = subprocess.Popen([sys.executable, str(script), "--listen", "stdio://"],
+                                   cwd=workspace, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        app = ControllerAppServer(workspace, process)
         try:
-            ledger = V3Store(reopened, 7)
-            self.assertEqual(ledger.assignment_record(self.assignment_id)["state"], "completed")
-            self.assertEqual(ledger.session_record(self.session_id)["thread_id"], "thread_1")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                left, right = socket.socketpair()
+                with left, right, left.makefile("rb") as reader:
+                    left.settimeout(4)
+                    right.settimeout(4)
+                    worker_task = pool.submit(work, right)
+                    endpoint = WorkerEndpoint(root / "unused.sock", self.ledger,
+                                              {os.geteuid() + 1: "worker"}, request_timeout=4)
+                    endpoint._connection = left
+                    endpoint._reader = reader
+                    endpoint._channel = ControllerWorkerConnection(left, reader, {os.geteuid(): "worker"}, self.ledger)
+                    runtime = ControllerProjectRuntime(
+                        app=app, endpoint=endpoint, workflow_home=workflow, snapshot_root=broker_root / "snapshots",
+                        evidence_root=root / "evidence", profile_digest="b" * 64,
+                        allowed_roles={"explorer": policy.definition_digest},
+                        grants={self.assignment_id: ("fixture", revision)}, authorize=lambda *_: True,
+                        runtime_limit_seconds=3600, output_limit_bytes=32768,
+                    )
+                    try:
+                        with (
+                            patch("connector.controller.GitHubClient", return_value=self.client),
+                            patch.object(broker, "verify_ready", return_value=True),
+                        ):
+                            run_project_services(config, "fixture-token", StopAfterPolls(), store=self.store,
+                                                 fetcher=fetcher, runtime=runtime, current_config=lambda: config)
+                    finally:
+                        if left.fileno() >= 0:
+                            left.shutdown(socket.SHUT_WR)
+                    worker_task.result(timeout=5)
         finally:
-            reopened.close()
+            app.shutdown()
+        row = self.ledger.assignment_record(self.assignment_id)
+        self.assertEqual(row["state"], "completed")
+        self.assertEqual(row["starting_commit"], revision)
+        self.assertEqual(json.loads(row["result"])["evidence"], [{"path": "README.md", "start_line": 1, "end_line": 1}])
+        self.assertEqual(self.ledger.session_record(self.session_id)["thread_id"], "fixture-native-thread")
+        self.assertIsNotNone(self.correlation_id)
+        self.assertIsNone(self.ledger.command_candidate(20))
+        self.assertEqual(self.ledger.db.execute(
+            "SELECT reason FROM v3_commands WHERE issue_number=20",
+        ).fetchone()["reason"], "pre_cutover")
 
 
 class _FixtureBroker:
@@ -398,6 +476,7 @@ class _FixtureGitHub:
                 "number": number, "repository_url": self.base, "state": "open",
                 "node_id": f"node-{number}", "title": f"{prefix} command {number}",
                 "body": body, "user": {"id": 4},
+                "created_at": getattr(self.fixture, "issue_creation", {}).get(number, "2027-01-01T10:00:01Z"),
                 "performed_via_github_app": {"id": 9},
             })
         return issues
@@ -406,7 +485,8 @@ class _FixtureGitHub:
         return {
             "title": f"codex-dot-v3: command {number}",
             "body": self.fixture.issue_bodies[number], "lastEditedAt": None,
-            "timelineItems": {"totalCount": 0},
+            "timelineItems": {"totalCount": 0}, "id": node_id,
+            "createdAt": getattr(self.fixture, "issue_creation", {}).get(number, "2027-01-01T10:00:01Z"),
         }
 
     def comments(self, number):
@@ -443,8 +523,3 @@ class _FixtureGitHub:
     def all_comments(self):
         return [comment["body"] for comments in self.fixture.comments_by_issue.values()
                 for comment in comments]
-
-
-class _FixtureLegacyWorker:
-    def ready(self):
-        return False

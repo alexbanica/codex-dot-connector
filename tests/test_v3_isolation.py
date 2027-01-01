@@ -1,20 +1,6 @@
 from pathlib import Path
 import json,unittest
 from connector.adapters.ipc_v3 import *
-class IPC(unittest.TestCase):
- def test_binding_and_operation(self):
-  x={'version':3,'assignment_id':'a1','workspace_id':'w1','operation':'thread_start','payload':{}}
-  self.assertEqual(parse_request(json.dumps(x),'a1','w1'),x)
-  x['operation']='raw_provider'
-  with self.assertRaises(V3IPCError):parse_request(json.dumps(x),'a1','w1')
-
- def test_ipc_rejects_non_string_operations_and_boolean_versions(self):
-  import json
-  from connector.adapters.ipc_v3 import parse_request
-  request={'version':True,'assignment_id':'a1','workspace_id':'w1','operation':'thread_start','payload':{}}
-  with self.assertRaises(V3IPCError):parse_request(json.dumps(request),'a1','w1')
-  request['version']=3;request['operation']=[]
-  with self.assertRaises(V3IPCError):parse_request(json.dumps(request),'a1','w1')
 
 class SnapshotReaderTests(unittest.TestCase):
  def setUp(self):
@@ -256,6 +242,25 @@ class WorkerFrameTests(unittest.TestCase):
                 self.assertEqual(status["payload"], {"disposition": "uncertain", "result": None})
                 self.assertEqual(worker_operation_response(self.frame, journal, handler), status)
             handler.assert_called_once_with("assignment-1", self.frame["payload"])
+
+    def test_tool_refusal_is_replayed_without_stopping_the_worker(self):
+        import tempfile
+        from unittest.mock import Mock
+
+        from connector.adapters.store_v3 import WorkerOperationStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            handler = Mock(side_effect=ValueError("snapshot file unavailable"))
+            with WorkerOperationStore(Path(directory)) as journal:
+                first = worker_operation_response(self.frame, journal, handler)
+                self.assertEqual(first["payload"]["result"], {"error": "tool_refused"})
+                self.assertEqual(worker_operation_response(self.frame, journal, handler), first)
+                other = {**self.frame, "operation_id": "operation-2"}
+                handler.side_effect = None
+                handler.return_value = {"value": "fixture"}
+                self.assertEqual(worker_operation_response(other, journal, handler)["payload"]["result"],
+                                 {"value": "fixture"})
+            self.assertEqual(handler.call_count, 2)
 
     def test_completed_operation_replays_receipt_without_invoking_handler(self):
         import tempfile

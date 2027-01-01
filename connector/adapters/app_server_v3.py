@@ -1,7 +1,7 @@
 """V3 role and turn policy validation."""
 from dataclasses import dataclass, replace
 import json
-import hashlib,tomllib,os
+import hashlib,tomllib
 from pathlib import Path
 from .app_server import AppServer, AppServerError
 
@@ -68,40 +68,15 @@ V3_DYNAMIC_TOOLS = (
 class V3AppServer(AppServer):
     """App server transport that answers only registered V3 dynamic tool calls."""
 
-    def __init__(self, workspace: Path, executable: str = "codex",
-                 proxy_socket_path: Path | None = None) -> None:
-        super().__init__(workspace, executable)
-        self.proxy_socket_path = Path(proxy_socket_path) if proxy_socket_path else None
+    def __init__(self, workspace: Path):
+        super().__init__(workspace)
         self._v3_dispatchers = {}
 
-    def _ensure_started(self, timeout: float) -> None:
-        if self.proxy_socket_path is None:
-            return super()._ensure_started(timeout)
-        import sys
+    def _initialize_stream(self, timeout: float) -> None:
         import threading
-        if self.process is not None and self.process.poll() is None and self._initialized and not self._fatal:
-            return
-        self.shutdown()
-        import subprocess
-        trusted_root = Path(__file__).resolve().parents[2]
-        proxy_env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "HOME": os.environ.get("HOME", "/tmp"),
-            "PYTHONPATH": str(trusted_root),
-        }
-        self.process = subprocess.Popen(
-            [sys.executable, "-m", "connector.adapters.inference_v3", "proxy",
-             str(self.proxy_socket_path)],
-            cwd=trusted_root,
-            env=proxy_env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        )
+
         self._fatal = False
         self._pending.clear()
-        self._sent_turn = False
         threading.Thread(target=self._read_stdout, args=(self.process,), daemon=True).start()
         try:
             self.request("initialize", {
@@ -168,6 +143,41 @@ class V3AppServer(AppServer):
             return
         finally:
             self._fail_pending(process)
+
+
+class ControllerAppServer(V3AppServer):
+    """Controller RPC over inherited stdio to one isolated pinned app-server."""
+
+    def __init__(self, workspace, process):
+        super().__init__(workspace)
+        self.process = process
+
+    def _ensure_started(self, timeout):
+        if self.process is None or self.process.poll() is not None or self._fatal:
+            raise AppServerError("controller inference requires supervised restart")
+        if not self._initialized:
+            self._initialize_stream(timeout)
+
+    def register_v3_dispatcher(self, thread_id, dispatcher):
+        if not isinstance(dispatcher, V3WorkerToolDispatcher):
+            raise AppServerError("controller inference requires worker-only tool forwarding")
+        super().register_v3_dispatcher(thread_id, dispatcher)
+
+    def _write(self, message):
+        from .inference_v3 import _ALLOWED_METHODS
+
+        method = message.get("method")
+        if method is not None:
+            params = message.get("params")
+            if method not in _ALLOWED_METHODS or not isinstance(params, dict):
+                raise AppServerError("controller inference method is not allowed")
+            if "cwd" in params and params["cwd"] != str(self.workspace):
+                raise AppServerError("controller inference workspace is not private")
+            if "runtimeWorkspaceRoots" in params and params["runtimeWorkspaceRoots"] != [str(self.workspace)]:
+                raise AppServerError("controller inference workspace roots are not private")
+            if method in {"thread/start", "thread/resume", "turn/start"} and params.get("approvalPolicy") != "never":
+                raise AppServerError("controller inference approval escalation is unavailable")
+        super()._write(message)
 
 @dataclass(frozen=True,slots=True)
 class RolePolicy:
@@ -294,9 +304,13 @@ class V3RoleSession:
         user_input = tools.get("experimental_request_user_input") if isinstance(tools, dict) else None
         # The pinned app server omits this field from the typed Config response.
         # The authenticated bridge supplies the fixed override on its command line.
-        bridge_enforced = (isinstance(self.server, V3AppServer)
-                           and self.server.proxy_socket_path is not None
-                           and user_input is None)
+        bridge_enforced = False
+        if isinstance(self.server, ControllerAppServer) and user_input is None:
+            from .inference_v3 import _runtime_command
+
+            process = self.server.process
+            command = _runtime_command()
+            bridge_enforced = process is not None and process.args[-len(command):] == command
         if (not isinstance(features, dict) or any(features.get(name) is not False for name in required_false)
                 or effective.get("mcp_servers") != {} or effective.get("web_search") != "disabled"
                 or effective.get("plugins") != {} or effective.get("apps") is not None
@@ -489,9 +503,8 @@ class V3DynamicToolDispatcher:
                 or set(params) - {"supportedResultFormat", "threadId", "turnId", "callId", "namespace", "tool", "arguments"}
                 or not {"threadId", "turnId", "callId", "namespace", "tool", "arguments"} <= set(params)):
             raise AppServerError("invalid V3 dynamic tool request")
-        if (self.session.thread_id is None or self.session.turn_id is None
-                or params["threadId"] != self.session.thread_id
-                or params["turnId"] != self.session.turn_id
+        if (self.session.thread_id is None or params["threadId"] != self.session.thread_id
+                or not self._accept_turn(params["turnId"])
                 or not isinstance(params["callId"], str)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", params["callId"])
                 or params["namespace"] not in (None, "")
@@ -520,6 +533,9 @@ class V3DynamicToolDispatcher:
         return {"contentItems": [{"type": "inputText", "text": content}], "success": True}
 
 
+    def _accept_turn(self, turn_id):
+        return self.session.turn_id is not None and turn_id == self.session.turn_id
+
     def _dispatch_tool(self, params, tool, arguments):
         handlers = {
             "list_files": self.reader.list_files,
@@ -537,6 +553,13 @@ class V3WorkerToolDispatcher(V3DynamicToolDispatcher):
             raise AppServerError("worker tool forwarding requires current authority")
         super().__init__(session, None, authorize=authorize)
         self.forward = forward
+
+    def _accept_turn(self, turn_id):
+        # The provider can emit a tool call just after acknowledging a turn.
+        # The controller endpoint waits for the exact durable turn binding.
+        import re
+
+        return isinstance(turn_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", turn_id) is not None
 
     def _dispatch_tool(self, params, tool, arguments):
         assignment_id, workspace_id, _profile_digest = self.session.evidence_binding
@@ -621,38 +644,3 @@ def _matches_schema(value, schema: dict) -> bool:
     if kind == "boolean":
         return type(value) is bool
     return False
-
-
-class V3Dispatcher:
-    """Assignment-bound V3 message dispatcher, separate from the legacy worker."""
-
-    def __init__(self, session: V3RoleSession, assignment_id: str, workspace_id: str):
-        from .ipc_v3 import _ID
-        if not _ID.fullmatch(assignment_id) or not _ID.fullmatch(workspace_id):
-            raise AppServerError("invalid V3 dispatcher binding")
-        self.session = session
-        self.assignment_id = assignment_id
-        self.workspace_id = workspace_id
-
-    def handle(self, body: str | bytes, timeout: float) -> dict:
-        from .ipc_v3 import parse_request, V3IPCError
-        import json
-        try:
-            request = parse_request(body, self.assignment_id, self.workspace_id)
-            operation, payload = request["operation"], request["payload"]
-            if operation == "thread_start" and payload == {}:
-                result = {"thread_id": self.session.create(timeout)}
-            elif operation == "turn_start" and set(payload) == {"instruction", "output_schema"}:
-                result = {"turn_id": self.session.start_turn(payload["instruction"], payload["output_schema"], timeout)}
-            elif operation == "turn_inspect" and payload == {}:
-                result = self.session.read_result(timeout)
-            elif operation == "turn_interrupt" and set(payload) == {"turn_id"}:
-                result = {"interrupted": self.session.interrupt(payload["turn_id"], timeout)}
-            else:
-                raise V3IPCError("unsupported typed V3 operation")
-            encoded = json.dumps(result, separators=(",", ":")).encode()
-            if len(encoded) > 32768:
-                raise V3IPCError("V3 result exceeds limit")
-            return {"ok": True, "result": result}
-        except (V3IPCError, AppServerError, OSError, ValueError, TypeError):
-            return {"ok": False, "error": "operation_failed"}

@@ -167,49 +167,6 @@ if __name__ == "__main__":
     unittest.main()
 
 class FetchServiceTests(unittest.TestCase):
-    def test_unix_client_requires_configured_grant_and_returns_bound_snapshot(self):
-        import io
-        import json
-        from unittest.mock import Mock, patch
-        from connector.adapters.fetch_v3 import RepositoryFetchClient, RepositoryFetchService, FetchServiceError
-        from connector.adapters.repositories_v3 import WorkspaceSnapshot
-
-        class Broker:
-            registrations = {"repo": type("Registration", (), {"allowed_revisions": frozenset({"a" * 40})})()}
-
-            def verify_ready(self):
-                return True
-
-            def prepare(self, assignment_id, repository_id, revision, mode, grant):
-                return WorkspaceSnapshot("workspace_1", Path("/srv/snapshots/workspace_1"), revision,
-                                         repository_id, mode, assignment_id)
-
-        grant = RepositoryGrant("assign_1", "repo", "a" * 40, frozenset({"read"}), 1)
-        service = RepositoryFetchService(Path("/unused.sock"), Broker(), {"assign_1": grant})
-        client = RepositoryFetchClient(Path("/fixture.sock"))
-
-        class Connection:
-            def settimeout(self, timeout):
-                pass
-
-            def connect(self, path):
-                self.path = path
-
-            def sendall(self, payload):
-                self.response = json.dumps(service._dispatch(json.loads(payload))).encode() + b"\n"
-
-            def makefile(self, mode):
-                return io.BytesIO(self.response)
-
-            def close(self):
-                pass
-
-        with patch("connector.adapters.fetch_v3.socket.socket", return_value=Connection()):
-            self.assertTrue(client.readiness())
-            snapshot = client.prepare("assign_1", "repo", "a" * 40)
-            self.assertEqual(snapshot.path, Path("/srv/snapshots/workspace_1"))
-            with self.assertRaises(FetchServiceError):
-                client.prepare("assign_1", "other", "a" * 40)
 
     def test_github_verifier_rejects_redirects_and_checks_stable_identity(self):
         import json

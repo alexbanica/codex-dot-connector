@@ -92,7 +92,7 @@ class StoreV3Tests(unittest.TestCase):
         self.v3.db.execute("UPDATE meta SET value='1/7' WHERE key='v3'")
         migrated = V3Store(self.store, 7)
         self.assertEqual(migrated.pending_events()[0]["event_id"], event)
-        self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "3/7")
+        self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "4/7")
         self.assertEqual(migrated.db.execute("SELECT COUNT(*) FROM v3_questions").fetchone()[0], 0)
 
     def test_beta4_backup_migrates_without_mutating_the_original(self):
@@ -113,7 +113,7 @@ class StoreV3Tests(unittest.TestCase):
         try:
             migrated = V3Store(copied_store, 7)
             self.assertEqual(migrated.pending_events()[0]["event_id"], event)
-            self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "3/7")
+            self.assertEqual(migrated.db.execute("SELECT value FROM meta WHERE key='v3'").fetchone()[0], "4/7")
             self.assertEqual(migrated.db.execute("PRAGMA foreign_key_check").fetchall(), [])
         finally:
             copied_store.close()
@@ -153,6 +153,30 @@ class StoreV3Tests(unittest.TestCase):
         with self.assertRaises(StoreError):
             self.v3.bind_worker(second, "worker-b", "first")
         self.assertEqual(self.v3.bind_worker(first, "worker-a", "first"), 1)
+
+    def test_controller_operations_are_separate_for_distinct_assignments(self):
+        first, second, operation = str(uuid4()), str(uuid4()), str(uuid4())
+        for issue, assignment in enumerate((first, second), 5):
+            self.v3.claim(Candidate(issue, command=Command("assignments", str(uuid4()))),
+                         grant_id="g", grant_revision="1")
+            self.v3.assignment(assignment_id=assignment, issue_number=issue, grant_id="g", grant_revision="1",
+                               repository_id="fixture", starting_commit="a" * 40, role="explorer")
+        self.v3.register_worker("worker", "volume", "incarnation")
+        self.assertEqual(self.v3.bind_worker(first, "worker", "incarnation"), 1)
+        with self.assertRaises(StoreError):
+            self.v3.reserve_worker_operation(
+                first, "worker", "incarnation", 1, operation, "a" * 64,
+                tool_turn=("snapshot", "thread", "terminal-turn"),
+            )
+        for assignment in (first, second):
+            generation = self.v3.bind_worker(assignment, "worker", "incarnation")
+            self.assertEqual(self.v3.reserve_worker_operation(
+                assignment, "worker", "incarnation", generation, operation, "a" * 64), (True, None))
+            self.v3.record_worker_response(
+                assignment, "worker", "incarnation", generation, operation, assignment)
+        for assignment in (first, second):
+            self.assertEqual(self.v3.reserve_worker_operation(
+                assignment, "worker", "incarnation", 1, operation, "a" * 64), (False, assignment))
 
     def test_worker_binding_fences_stale_incarnation_and_retains_operation(self):
         assignment_id, operation_id = str(uuid4()), str(uuid4())
@@ -283,3 +307,19 @@ class WorkerOperationStoreTests(unittest.TestCase):
                 self.assertEqual(journal.reserve(*operation), ("completed", '{"turn_id":"turn-1"}'))
                 with self.assertRaises(StoreError):
                     journal.reserve("operation-1", "assignment-1", 2, "a" * 64)
+
+    def test_draft_worker_journal_preserves_receipt_with_assignment_scoped_keys(self):
+        from connector.adapters.store_v3 import _DRAFT_WORKER_OPERATIONS
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            db = sqlite3.connect(state / "operations.sqlite3")
+            try:
+                db.execute(_DRAFT_WORKER_OPERATIONS)
+                db.execute("INSERT INTO operations VALUES (?,?,?,?,?)", ("operation-1", "first", 1, "a" * 64, "{}"))
+                db.commit()
+            finally:
+                db.close()
+            with WorkerOperationStore(state) as journal:
+                self.assertEqual(journal.reserve("operation-1", "first", 1, "a" * 64), ("completed", "{}"))
+                self.assertEqual(journal.reserve("operation-1", "second", 1, "b" * 64), ("reserved", None))

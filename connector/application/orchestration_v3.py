@@ -420,7 +420,7 @@ class ProjectLifecycle:
     def busy(self):
         return self.ledger.global_busy()
 
-    def poll(self, *, legacy_busy):
+    def poll(self):
         if self.stop_event.is_set():
             return
         if not self._ready():
@@ -446,11 +446,11 @@ class ProjectLifecycle:
             elif command.kind in self._READS:
                 self._query(candidate)
             elif command.kind in self._CONTINUATIONS:
-                if not legacy_busy and not self.busy():
+                if not self.busy():
                     self._continue(candidate)
             elif command.kind == "interrupt":
                 self._interrupt(candidate)
-        if not legacy_busy and not self.busy() and not self.stop_event.is_set():
+        if not self.busy() and not self.stop_event.is_set():
             queued = self.ledger.queued_assignments()
             if queued:
                 self._start_assignment(queued[0])

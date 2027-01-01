@@ -69,43 +69,6 @@ class SessionStoreTests(unittest.TestCase):
             SessionStore(self.store, 7)
 
 
-    def test_existing_v1_identity_and_schema_upgrade_are_atomic(self):
-        path = Path(self.tmp.name) / "old.sqlite"
-        Store.initialize(path)
-        old = Store(path)
-        self.addCleanup(old.close)
-        config = ControllerConfig("owner", "repo", 7, 9, 10, frozenset({11}))
-        old.bind_configuration(config)
-        upgraded = replace(config, v2_enabled=True, allowed_app_ids=frozenset({12}))
-        old.connection.set_authorizer(
-            lambda action, name, *_: sqlite3.SQLITE_DENY
-            if action == sqlite3.SQLITE_CREATE_TABLE and name == "v2_work" else sqlite3.SQLITE_OK
-        )
-        with self.assertRaises(sqlite3.DatabaseError):
-            old.bind_configuration(upgraded)
-        old.connection.set_authorizer(None)
-        old.bind_configuration(config)
-        self.assertFalse(old.connection.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'v2_%'").fetchall())
-        old.bind_configuration(upgraded)
-        old.bind_configuration(upgraded)
-        self.assertIsNone(old.probe_configuration(upgraded).allowed_app_ids)
-        from unittest.mock import Mock
-        from connector.adapters.queue import GitHubQueue
-        from connector.adapters.queue_v2 import SessionQueue
-        client = Mock()
-        client.repository_visibility.return_value = (7, True)
-        issue = dict(number=90, state="open", user={"id": 11}, title="codex-dot-probe: synthetic",
-                     body=json.dumps(dict(version=1, job_id="11111111-1111-4111-8111-111111111111", kind="probe")))
-        client.open_issues.return_value = [issue]
-        self.assertIsNone(next(GitHubQueue(client, old.probe_configuration(upgraded)).candidates()).rejection_reason)
-        client.open_issues.return_value = [issue | {"title": "codex-dot-session: synthetic"}]
-        self.assertEqual(next(SessionQueue(client, upgraded).candidates(lambda _: False)).reason, "unauthorized_app")
-
-        with self.assertRaises(StoreError):
-            old.bind_configuration(replace(upgraded, allowed_app_ids=frozenset({13})))
-        old.connection.execute("ALTER TABLE v2_work ADD COLUMN extra TEXT")
-        with self.assertRaises(StoreError):
-            old.bind_configuration(upgraded)
 
     def test_event_and_command_rollback_together_and_delivery_is_stable(self):
         cmd = Command("list", "44444444-4444-4444-8444-444444444444")

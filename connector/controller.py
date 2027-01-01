@@ -3,17 +3,9 @@
 from __future__ import annotations
 
 import threading
-import time
 
 from .adapters.github import GitHubClient, GitHubError
-from .adapters.fetch_v3 import RepositoryFetchClient
-from .adapters.ipc import SocketWorker
-from .adapters.queue import GitHubQueue, QueueError, encode_status
-from .adapters.queue_v2 import SessionQueue
-from .application.sessions import SessionLifecycle
 from .adapters.store import ControllerLock, Store
-from .adapters.store_v3 import has_project_execution_risk
-from .application.lifecycle import ProbeLifecycle
 from .config import ControllerConfig
 
 _DB_NAME = "connector.sqlite3"
@@ -23,109 +15,120 @@ class ProjectExecutionUnavailable(RuntimeError):
     """The deployment lacks the verified V3 execution boundary."""
 
 
-def _require_supported_mode(config: ControllerConfig):
-    if not config.v3.enabled:
-        return None
-    try:
-        from .worker_v3 import ProjectWorkerClient
+def run_project_services(config, token, stop_event, *, store, fetcher, runtime, current_config):
+    """Run only the V3 queue and owned provider sessions for the native profile."""
+    from .adapters.queue_v3 import V3Queue
+    from .adapters.store_v3 import V3Store
+    from .application.orchestration_v3 import ProjectLifecycle
 
-        profile = config.v3
-        if profile.worker_socket_path is None or profile.broker_socket_path is None:
-            raise ProjectExecutionUnavailable("V3 services are not configured")
-        broker = RepositoryFetchClient(profile.broker_socket_path, config.request_timeout, expected_uid=12003)
-        worker = ProjectWorkerClient(profile.worker_socket_path, config.request_timeout)
-        if not broker.readiness() or worker.readiness(profile).get("ready") is not True:
-            raise ProjectExecutionUnavailable("V3 service verification failed")
-    except (AttributeError, ImportError, OSError, RuntimeError, ValueError) as error:
-        raise ProjectExecutionUnavailable("V3 execution services are unavailable") from error
-    return broker, worker
+    if not config.v3.enabled or config.v3.queue_cutover is None:
+        raise ProjectExecutionUnavailable("native V3 requires a fixed queue cutoff and V3-only settings")
+    ledger = V3Store(store, config.repository_id)
+    ledger.install_cutover(config.v3.queue_cutover)
+    client = GitHubClient(config.owner, config.repository, token, config.request_timeout)
+    client.stop_event = stop_event
+    queue = V3Queue(client, config, cutover=ledger.cutover())
+    queue.verify_reporter()
 
+    def current_profile():
+        value = current_config()
+        if (value.owner, value.repository, value.repository_id, value.reporter_user_id, value.v3.queue_cutover) != (
+                config.owner, config.repository, config.repository_id, config.reporter_user_id, ledger.cutover()):
+            raise ProjectExecutionUnavailable("native V3 queue binding changed")
+        return value.v3
 
-def initialize(config: ControllerConfig) -> None:
-    project_services = _require_supported_mode(config)
-    with ControllerLock(config.state_dir / "controller.lock"):
-        path = config.state_dir / _DB_NAME
-        Store.initialize(path)
-        store = Store(path)
+    lifecycle = ProjectLifecycle(ledger, queue, fetcher, runtime, current_profile, stop_event)
+    while not stop_event.is_set():
+        if runtime.app.process is None or runtime.app.process.poll() is not None:
+            raise ProjectExecutionUnavailable("controller inference process stopped")
         try:
-            store.bind_configuration(config)
-            if project_services:
-                from .adapters.store_v3 import V3Store
-                project_store = V3Store(store, config.repository_id)
-                if config.v3.queue_cutover is not None:
-                    project_store.install_cutover(config.v3.queue_cutover)
-        finally:
-            store.close()
+            lifecycle.poll()
+        except (GitHubError, OSError):
+            pass
+        stop_event.wait(1 if lifecycle.busy() else config.poll_seconds)
 
 
-def run(config: ControllerConfig, token: str, stop_event: threading.Event, *, current_config=None) -> None:
-    project_services = _require_supported_mode(config)
-    with ControllerLock(config.state_dir / "controller.lock"):
-        store = Store(config.state_dir / _DB_NAME)
-        client = GitHubClient(config.owner, config.repository, token, config.request_timeout)
-        client.stop_event = stop_event
+def run_native(config, token, stop_event, *, current_config):
+    """Start the credential-owning controller and its isolated provider subprocess."""
+    import os
+    from pathlib import Path
+
+    from .adapters.app_server_v3 import ControllerAppServer, load_beta5_explorer_policy
+    from .adapters.fetch_v3 import LocalRepositoryFetcher
+    from .adapters.inference_v3 import (
+        InferenceEgressGateway, install_inference_egress_policy, start_controller_inference,
+    )
+    from .adapters.ipc_v3 import WorkerEndpoint
+    from .adapters.limits_v3 import MIB, cgroup_ceilings
+    from .adapters.store_v3 import V3Store
+    from .adapters.workflow_v3 import verify_inventory
+    from .worker_v3 import ControllerProjectRuntime
+
+    profile = config.v3
+    if (not profile.enabled or profile.queue_cutover is None
+            or not profile.inference_provider_hosts or os.geteuid() != 0
+            or cgroup_ceilings()["memory_limit_bytes"] > 2048 * MIB):
+        raise ProjectExecutionUnavailable("native V3 controller prerequisites are unavailable")
+    controller_uid, worker_uid, inference_uid, group = 12001, 12004, 12005, 12000
+    workspace = Path("/var/lib/connector-native-inference/cwd")
+    inference_home = Path("/var/lib/codex-v3")
+    port = 19991
+    install_inference_egress_policy(inference_uid, port)
+    with InferenceEgressGateway(port, profile.inference_provider_hosts):
+        process = start_controller_inference(
+            inference_uid=inference_uid, inference_gid=inference_uid, home=inference_home,
+            workspace=workspace, gateway_port=port,
+        )
+        app = ControllerAppServer(workspace, process)
         try:
-            ledger = store.bind_configuration(config)
-            worker = SocketWorker(str(config.socket_path), config.request_timeout)
-            sessions = (SessionLifecycle(ledger, SessionQueue(client, config), worker, config, stop_event)
-                        if config.v2_enabled else None)
-            lifecycle = ProbeLifecycle(
-                store, GitHubQueue(client, store.probe_configuration(config)), worker,
-                encode_status, config, stop_event, sessions,
-            )
-            project = None
-            if project_services:
-                from .adapters.queue_v3 import V3Queue
-                from .adapters.store_v3 import V3Store
-                from .application.orchestration_v3 import ProjectLifecycle
+            os.setgroups([])
+            os.setgid(group)
+            os.setuid(controller_uid)
+            with ControllerLock(config.state_dir / "controller.lock"):
+                state_path = config.state_dir / _DB_NAME
+                if not state_path.exists():
+                    Store.initialize(state_path)
+                store = Store(state_path)
+                try:
+                    ledger = V3Store(store, config.repository_id)
+                    workflow = profile.workflow_bundle_dir
+                    role = load_beta5_explorer_policy(workflow / "agents" / "explorer.toml")
+                    if (verify_inventory(workflow / "skills", workflow / "agents") != profile.workflow_bundle_sha256
+                            or (workflow / "workflow-revision").read_text(encoding="ascii").strip() != profile.workflow_revision
+                            or role.definition_digest != profile.role_profile_map["explorer"].definition_sha256):
+                        raise ProjectExecutionUnavailable("native Explorer pin mismatch")
+                    root = config.state_dir / "repository-data"
+                    (root / "snapshots").mkdir(mode=0o700, parents=True, exist_ok=True)
+                    fetcher = LocalRepositoryFetcher.from_config(profile, root)
 
-                project_store = V3Store(store, config.repository_id)
-                if config.v3.queue_cutover is not None:
-                    project_store.install_cutover(config.v3.queue_cutover)
-                if project_store.cutover() != config.v3.queue_cutover:
-                    raise ProjectExecutionUnavailable("V3 queue cutover differs from durable state")
-                project_queue = V3Queue(client, config, cutover=project_store.cutover())
-                project_queue.verify_reporter()
+                    def authorize(assignment, role_name):
+                        current = current_config()
+                        grant = profile.grant_map.get(assignment)
+                        return (
+                            (current.owner, current.repository, current.repository_id, current.reporter_user_id)
+                            == (config.owner, config.repository, config.repository_id, config.reporter_user_id)
+                            and current.v3.enabled and current.v3.queue_cutover == profile.queue_cutover
+                            and grant is not None and current.v3.grant_map.get(assignment) == grant
+                            and role_name in grant.permitted_roles
+                            and current.v3.role_profile_map.get(role_name) == profile.role_profile_map.get(role_name)
+                        )
 
-                def current_project():
-                    if current_config is None:
-                        return config.v3
-                    value = current_config()
-                    if (value.repository_id, value.owner, value.repository, value.reporter_user_id) != (
-                            config.repository_id, config.owner, config.repository, config.reporter_user_id):
-                        raise ProjectExecutionUnavailable("V3 queue binding changed")
-                    if value.v3.queue_cutover != project_store.cutover():
-                        raise ProjectExecutionUnavailable("V3 queue cutover differs from durable state")
-                    return value.v3
-
-                project = ProjectLifecycle(
-                    project_store, project_queue,
-                    *project_services, current_project, stop_event,
-                )
-            next_poll = 0.0
-            while not stop_event.is_set():
-                # Recovery of an already-dispatched turn uses only local evidence.
-                if sessions:
-                    sessions.recover(allow_effects=False)
-                lifecycle.reconcile(ready=False)
-                if time.monotonic() >= next_poll:
-                    try:
-                        if project:
-                            project.poll(legacy_busy=bool(store.jobs_needing_reconciliation())
-                                         or bool(sessions and sessions.busy()))
-                            lifecycle.poll_and_report(allow_execution=not project.busy())
-                        elif has_project_execution_risk(store):
-                            lifecycle.poll_and_report(allow_execution=False)
-                        else:
-                            lifecycle.poll_and_report()
-                    except (GitHubError, QueueError, OSError):
-                        # Durable state remains available after temporary transport failures.
-                        pass
-                    next_poll = time.monotonic() + config.poll_seconds
-                delay = max(0, next_poll - time.monotonic())
-                if project and project.busy() or sessions and (
-                        sessions.busy() or store.jobs_needing_reconciliation()):
-                    delay = min(delay, 1)
-                stop_event.wait(delay)
+                    with WorkerEndpoint(
+                        Path("/run/codex-dot-native/tools.sock"), ledger, {worker_uid: "worker"},
+                        request_timeout=config.request_timeout,
+                    ) as endpoint:
+                        runtime = ControllerProjectRuntime(
+                            app=app, endpoint=endpoint, workflow_home=workflow, snapshot_root=root / "snapshots",
+                            evidence_root=config.state_dir / "tool-evidence", profile_digest=profile.workflow_bundle_sha256,
+                            workflow_revision=profile.workflow_revision, allowed_roles={"explorer": role.definition_digest},
+                            grants={grant.assignment_id: (grant.repository_id, grant.starting_commit)
+                                    for grant in profile.grants},
+                            authorize=authorize, runtime_limit_seconds=profile.runtime_limit_seconds,
+                            output_limit_bytes=profile.output_limit_bytes,
+                        )
+                        run_project_services(config, token, stop_event, store=store, fetcher=fetcher,
+                                             runtime=runtime, current_config=current_config)
+                finally:
+                    store.close()
         finally:
-            store.close()
+            app.shutdown()

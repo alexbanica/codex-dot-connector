@@ -44,24 +44,7 @@ class SessionAdapterTests(unittest.TestCase):
    self.assertEqual(params['outputSchema'],schema)
    self.assertEqual(params['sandboxPolicy'],{'type':'readOnly','networkAccess':False})
 
- def test_worker_v3_is_disabled_without_service(self):
-  from unittest.mock import Mock
-  from connector.worker import Worker
-  result=Worker(Mock()).handle({'operation':'v3_create','payload':{}})
-  self.assertEqual(result,{'ok':False,'error':'operation_failed'})
 
- def test_assignment_bound_dispatcher_and_legacy_path_untouched(self):
-  import json
-  from unittest.mock import Mock
-  from connector.adapters.app_server_v3 import V3Dispatcher
-  from connector.adapters.ipc_v3 import V3IPCError
-  session=Mock();session.create.return_value='thread_1'
-  dispatcher=V3Dispatcher(session,'a1','w1')
-  body={'version':3,'assignment_id':'a1','workspace_id':'w1','operation':'thread_start','payload':{}}
-  self.assertEqual(dispatcher.handle(json.dumps(body),1),{'ok':True,'result':{'thread_id':'thread_1'}})
-  body['workspace_id']='w2'
-  self.assertEqual(dispatcher.handle(json.dumps(body),1),{'ok':False,'error':'operation_failed'})
-  session.create.assert_called_once_with(1)
 
  def test_requires_exactly_one_final_result_and_rejects_tool_items(self):
   from unittest.mock import Mock
@@ -187,52 +170,6 @@ class DynamicToolTests(unittest.TestCase):
    self.assertEqual(params['threadId'],'thread_1')
 
 
-class ProjectWorkerTests(unittest.TestCase):
- def test_assignment_and_followup_reuse_one_thread_and_snapshot_binding(self):
-  import hashlib
-  import uuid
-  from unittest.mock import Mock, patch
-  from connector.worker_v3 import ProjectWorker
-  with tempfile.TemporaryDirectory() as temporary:
-   root=Path(temporary)
-   workflow=root/'workflow'
-   (workflow/'skills').mkdir(parents=True)
-   (workflow/'agents').mkdir()
-   role_path=workflow/'agents'/'developer.toml'
-   role_path.write_text('name="developer"\nmodel="model"\ndeveloper_instructions="Read only"\n')
-   snapshots=root/'snapshots';snapshots.mkdir()
-   assignment=str(uuid.uuid4());repo='example-app';commit='a'*40
-   workspace_id=hashlib.sha256(f'{assignment}\0{repo}\0{commit}'.encode()).hexdigest()
-   workspace=snapshots/workspace_id
-   workspace.mkdir();(workspace/'README.md').write_text('fixture')
-   workspace.chmod(0o500);(workspace/'README.md').chmod(0o400)
-   marker=workspace.with_name(workspace.name+'.commit')
-   marker.write_text(commit);marker.chmod(0o400)
-   worker=ProjectWorker(workflow_home=workflow,snapshot_root=snapshots,evidence_root=root/'evidence',
-                        profile_digest='b'*64,allowed_roles={'developer':hashlib.sha256(role_path.read_bytes()).hexdigest()},
-                        grants={assignment:(repo,commit)})
-   worker.readiness=Mock(return_value={'ready':True})
-   with patch('connector.worker_v3.V3AppServer') as app_class, \
-        patch('connector.worker_v3.V3RoleSession') as session_class, \
-        patch('connector.worker_v3.SnapshotReader'):
-    app=app_class.return_value
-    session=session_class.return_value
-    session.create.return_value='thread_1'
-    session.start_turn.side_effect=['turn_1','turn_2']
-    started=worker.request({'version':3,'assignment_id':assignment,'workspace_id':workspace_id,
-                            'operation':'thread_start','payload':{'role':'developer'}})
-    first=worker.request({'version':3,'assignment_id':assignment,'workspace_id':workspace_id,
-                          'operation':'turn_start','payload':{'role':'developer','thread_id':'thread_1',
-                          'instruction':'Inspect README','dispatch_id':str(uuid.uuid4())}})
-    second=worker.request({'version':3,'assignment_id':assignment,'workspace_id':workspace_id,
-                           'operation':'turn_start','payload':{'role':'developer','thread_id':'thread_1',
-                           'instruction':'Now inspect the license','dispatch_id':str(uuid.uuid4())}})
-   self.assertEqual(started['thread_id'],'thread_1')
-   self.assertEqual(first['turn_id'],'turn_1')
-   self.assertEqual(second['turn_id'],'turn_2')
-   self.assertEqual(session.create.call_count,1)
-   self.assertEqual(session.start_turn.call_count,2)
-   self.assertEqual(app.register_v3_dispatcher.call_count,1)
 
 
 class WorkerToolForwardingTests(unittest.TestCase):
@@ -263,3 +200,17 @@ class WorkerToolForwardingTests(unittest.TestCase):
         with self.assertRaises(AppServerError):
             dispatcher.handle(args)
         session.tool_evidence.record.assert_called_once()
+
+    def test_paginated_citation_survives_a_shorter_reread(self):
+        from connector.worker_v3 import ControllerProjectRuntime
+
+        def page(offset, content, truncated):
+            return {"tool": "read_file", "result": {
+                "path": "README.md", "offset": offset, "content": content, "truncated": truncated,
+            }}
+
+        receipt = {"path": "README.md", "start_line": 3, "end_line": 3}
+        first = "line 1\nline 2\n"
+        self.assertTrue(ControllerProjectRuntime._citation_supported(receipt, [
+            page(0, first, True), page(len(first), "line 3\n", False), page(0, "line 1\n", True),
+        ]))

@@ -1,5 +1,7 @@
 # Issue protocol version 2
 
+Archived protocol reference for the corresponding pre-beta5 image and state.
+
 V2 is opt-in with `v2_enabled = true`. It adds persistent synthetic text
 conversations alongside V1. V1 issue and comment behavior remains defined by
 [Protocol V1](protocol-v1.md). A V1 job is never adopted as a V2 session.

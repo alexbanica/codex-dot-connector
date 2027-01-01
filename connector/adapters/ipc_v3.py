@@ -10,41 +10,17 @@ import socket
 import stat
 import struct
 import tempfile
+import threading
+import time
 from uuid import uuid4
 
 from .repositories_v3 import MAX_SNAPSHOT_BYTES, write_snapshot_archive
 
-MAX_REQUEST_BYTES = 24576
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
-_OPS = {"thread_start", "turn_start", "turn_inspect", "turn_interrupt"}
 
 
 class V3IPCError(ValueError):
     """The local worker request is malformed or outside the V3 interface."""
-
-
-def parse_request(body, assignment_id, workspace_id):
-    if (not isinstance(assignment_id, str) or not _ID.fullmatch(assignment_id)
-            or not isinstance(workspace_id, str) or not _ID.fullmatch(workspace_id)):
-        raise V3IPCError("invalid binding")
-    try:
-        raw = body.encode("utf-8") if isinstance(body, str) else body
-        if not isinstance(raw, bytes) or len(raw) > MAX_REQUEST_BYTES:
-            raise V3IPCError("request limit")
-        data = json.loads(raw)
-    except (UnicodeError, ValueError, RecursionError):
-        raise V3IPCError("invalid request") from None
-    if not isinstance(data, dict) or set(data) != {
-        "version", "assignment_id", "workspace_id", "operation", "payload",
-    }:
-        raise V3IPCError("invalid fields")
-    if (type(data["version"]) is not int or data["version"] != 3
-            or data["assignment_id"] != assignment_id
-            or data["workspace_id"] != workspace_id
-            or not isinstance(data["operation"], str) or data["operation"] not in _OPS
-            or not isinstance(data["payload"], dict)):
-        raise V3IPCError("binding mismatch")
-    return data
 
 
 # This is a private transport revision independent of the public issue protocol.
@@ -186,7 +162,12 @@ def worker_operation_response(frame, journal, invoke):
     else:
         disposition, evidence = journal.reserve(*identity)
         if disposition == "reserved":
-            result = invoke(frame["assignment_id"], request)
+            try:
+                result = invoke(frame["assignment_id"], request)
+            except ValueError:
+                # The tool refusal is definitive. Retrying the same operation must
+                # return the refusal without losing the worker or the journal.
+                result = {"error": "tool_refused"}
             if not isinstance(result, dict):
                 raise V3IPCError("invalid worker operation result")
             response = _worker_response(frame, "completed", result)
@@ -219,10 +200,11 @@ class ControllerWorkerConnection:
             raise V3IPCError("unexpected worker response")
         return frame
 
-    def _binding(self, assignment_id, worker_ready):
+    def _binding(self, assignment_id, worker_ready, *, ledger=None):
         if worker_ready(self.readiness) is not True:
             raise V3IPCError("worker readiness is unverified")
-        return self.ledger.bind_worker(assignment_id, self.worker_id, self.incarnation_id)
+        owner = self.ledger if ledger is None else ledger
+        return owner.bind_worker(assignment_id, self.worker_id, self.incarnation_id)
 
     def transfer_snapshot(self, snapshot, *, role, worker_ready):
         generation = self._binding(snapshot.assignment_id, worker_ready)
@@ -252,11 +234,12 @@ class ControllerWorkerConnection:
             raise V3IPCError("worker operation response binding mismatch")
         return reply
 
-    def request(self, assignment_id, operation_id, payload, *, worker_ready):
+    def request(self, assignment_id, operation_id, payload, *, worker_ready, ledger=None, tool_turn=None):
         """Reserve an owned operation and query evidence on repeated delivery."""
-        generation = self._binding(assignment_id, worker_ready)
+        owner = self.ledger if ledger is None else ledger
+        generation = self._binding(assignment_id, worker_ready, ledger=owner)
         binding = (assignment_id, self.worker_id, self.incarnation_id, generation, operation_id)
-        new, receipt = self.ledger.reserve_worker_operation(*binding, worker_operation_digest(payload))
+        new, receipt = owner.reserve_worker_operation(*binding, worker_operation_digest(payload), tool_turn=tool_turn)
         if receipt is not None:
             return json.loads(receipt)
         frame = {
@@ -271,7 +254,7 @@ class ControllerWorkerConnection:
                 or not isinstance(evidence["result"], dict)):
             raise V3IPCError("worker operation outcome is unverified")
         result = evidence["result"]
-        self.ledger.record_worker_response(*binding, json.dumps(result, ensure_ascii=True, allow_nan=False))
+        owner.record_worker_response(*binding, json.dumps(result, ensure_ascii=True, allow_nan=False))
         return result
 
 
@@ -287,6 +270,7 @@ class WorkerEndpoint:
         self._connection = None
         self._reader = None
         self._channel = None
+        self._exchange_lock = threading.RLock()
         if (len(self.worker_uids) != 1
                 or any(type(uid) is not int or uid <= 0 or uid == os.geteuid() for uid in self.worker_uids)
                 or not all(_valid_worker_id(value) for value in self.worker_uids.values())):
@@ -330,6 +314,10 @@ class WorkerEndpoint:
         return self
 
     def close_channel(self):
+        with self._exchange_lock:
+            self._close_channel()
+
+    def _close_channel(self):
         if self._reader is not None:
             self._reader.close()
         if self._connection is not None:
@@ -345,6 +333,10 @@ class WorkerEndpoint:
             self.path.unlink(missing_ok=True)
 
     def connected_worker(self):
+        with self._exchange_lock:
+            return self._connected_worker()
+
+    def _connected_worker(self):
         if self._channel is not None:
             # There are no unsolicited frames after readiness. A readable idle socket
             # has either closed or violated the ordered exchange contract.
@@ -364,6 +356,45 @@ class WorkerEndpoint:
             self.close_channel()
             raise
         return self._channel
+
+
+    def transfer_snapshot(self, snapshot, *, role, worker_ready):
+        with self._exchange_lock:
+            channel = self._connected_worker()
+            if channel is None:
+                raise V3IPCError("assigned worker is unavailable")
+            try:
+                channel.transfer_snapshot(snapshot, role=role, worker_ready=worker_ready)
+            except (OSError, V3IPCError):
+                self._close_channel()
+                raise
+
+    def forward_tool(self, assignment_id, operation_id, payload, *, worker_ready):
+        """Use a separate ledger connection for an app-server reader thread."""
+        from .store import Store
+        from .store_v3 import V3Store
+
+        with self._exchange_lock:
+            if self._channel is None:
+                raise V3IPCError("assigned worker is unavailable")
+            store = Store(self.ledger.store.path)
+            try:
+                worker_ledger = V3Store(store, self.ledger.repository_id)
+                binding = (assignment_id, payload["workspace_id"], payload["thread_id"], payload["turn_id"])
+                deadline = time.monotonic() + min(self.request_timeout, 2)
+                while not worker_ledger.active_worker_tool_turn(*binding):
+                    if time.monotonic() >= deadline:
+                        raise V3IPCError("native tool call does not belong to an active durable turn")
+                    time.sleep(0.01)
+                return self._channel.request(
+                    assignment_id, operation_id, payload, worker_ready=worker_ready, ledger=worker_ledger,
+                    tool_turn=binding[1:],
+                )
+            except (OSError, V3IPCError):
+                self._close_channel()
+                raise
+            finally:
+                store.close()
 
 
 class _SnapshotReader:

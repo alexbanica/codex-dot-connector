@@ -43,20 +43,27 @@ _OWNERSHIP_DDL = {
 }
 
 
-def has_project_execution_risk(store):
-    """Keep legacy dispatch gated across disabling a previously active profile."""
-    db = store.connection
-    names = {row[0] for row in db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'v3_*'"
-    )}
-    if not names:
-        return False
-    if not {"v3_assignments", "v3_sessions"} <= names:
-        return True
-    return db.execute(
-        "SELECT 1 FROM v3_assignments WHERE effect_intent IS NOT NULL OR state IN ('running','uncertain') "
-        "UNION ALL SELECT 1 FROM v3_sessions WHERE state IN ('running','uncertain') LIMIT 1"
-    ).fetchone() is not None
+_OPERATION_KEY = "PRIMARY KEY (assignment_id,generation,operation_id)"
+_DRAFT_OPERATIONS = _OWNERSHIP_DDL["v3_worker_operations"]
+_OWNERSHIP_DDL["v3_worker_operations"] = (
+    _DRAFT_OPERATIONS.replace("operation_id TEXT PRIMARY KEY", "operation_id TEXT NOT NULL")[:-1]
+    + ", " + _OPERATION_KEY + ")"
+)
+_DRAFT_WORKER_OPERATIONS = (
+    "CREATE TABLE operations (operation_id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL, "
+    "generation INTEGER NOT NULL, request_digest TEXT NOT NULL, response TEXT)"
+)
+_WORKER_OPERATIONS = (
+    _DRAFT_WORKER_OPERATIONS.replace("operation_id TEXT PRIMARY KEY", "operation_id TEXT NOT NULL")[:-1]
+    + ", " + _OPERATION_KEY + ")"
+)
+
+
+def _upgrade_operation_key(db, table, ddl):
+    db.execute(f"ALTER TABLE {table} RENAME TO {table}_draft")
+    db.execute(ddl)
+    db.execute(f"INSERT INTO {table} SELECT * FROM {table}_draft")
+    db.execute(f"DROP TABLE {table}_draft")
 
 
 class V3Store:
@@ -72,12 +79,14 @@ class V3Store:
         self._validate_legacy_store()
         marker = self.db.execute("SELECT value FROM meta WHERE key='v3' ").fetchone()
         present = dict(self.db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' AND name GLOB 'v3_*'"))
-        version = f"3/{self.repository_id}"
+        version = f"4/{self.repository_id}"
+        draft = f"3/{self.repository_id}"
         beta4 = f"2/{self.repository_id}"
         beta1 = f"1/{self.repository_id}"
         complete_schema = _DDL | _OWNERSHIP_DDL
         known_schemas = {
             version: complete_schema,
+            draft: complete_schema | {"v3_worker_operations": _DRAFT_OPERATIONS},
             beta4: _DDL,
             beta1: {name: ddl for name, ddl in _DDL.items() if name not in {"v3_turns", "v3_questions"}},
         }
@@ -89,6 +98,8 @@ class V3Store:
             for name, ddl in complete_schema.items():
                 if name not in present:
                     self.db.execute(ddl)
+            if marker[0] == draft:
+                _upgrade_operation_key(self.db, "v3_worker_operations", complete_schema["v3_worker_operations"])
             if marker[0] != version:
                 self.db.execute("UPDATE meta SET value=? WHERE key='v3'", (version,))
             return
@@ -165,16 +176,19 @@ class V3Store:
             return 1
 
     def reserve_worker_operation(self, assignment_id, worker_id, incarnation_id, generation,
-                                 operation_id, request_digest):
+                                 operation_id, request_digest, *, tool_turn=None):
         """Return whether dispatch is new, or return the existing durable disposition."""
         with self.store.transaction():
             self._verify_worker_owner(assignment_id, worker_id, incarnation_id, generation)
+            if tool_turn is not None and not self.active_worker_tool_turn(assignment_id, *tool_turn):
+                raise StoreError("native tool call does not belong to an active durable turn")
             existing = self.db.execute(
-                "SELECT assignment_id,generation,request_digest,response "
-                "FROM v3_worker_operations WHERE operation_id=?", (operation_id,)
+                "SELECT request_digest,response FROM v3_worker_operations "
+                "WHERE assignment_id=? AND generation=? AND operation_id=?",
+                (assignment_id, generation, operation_id),
             ).fetchone()
             if existing is not None:
-                if tuple(existing)[:3] != (assignment_id, generation, request_digest):
+                if existing["request_digest"] != request_digest:
                     raise StoreError("worker operation identity reused")
                 return False, existing["response"]
             self.db.execute(
@@ -194,6 +208,29 @@ class V3Store:
             )
             if cursor.rowcount != 1:
                 raise StoreError("worker operation response conflicts with durable state")
+
+    def active_worker_tool_turn(self, assignment_id, workspace_id, thread_id, turn_id):
+        return self.db.execute(
+            "SELECT 1 FROM v3_assignments a JOIN v3_sessions s USING(assignment_id) "
+            "JOIN v3_turns t ON t.session_id=s.session_id AND t.turn_id=s.turn_id "
+            "WHERE a.assignment_id=? AND a.workspace_id=? AND s.thread_id=? AND t.turn_id=? "
+            "AND a.state='running' AND a.effect_intent IS NULL AND s.state='running' AND t.state='dispatching'",
+            (assignment_id, workspace_id, thread_id, turn_id),
+        ).fetchone() is not None
+
+    def worker_tool_receipts(self, assignment_id, workspace_id, thread_id, turn_id):
+        rows = self.db.execute(
+            "SELECT response FROM v3_worker_operations WHERE assignment_id=? AND response IS NOT NULL LIMIT 4097",
+            (assignment_id,),
+        ).fetchall()
+        if len(rows) > 4096:
+            raise StoreError("worker receipt review exceeds limit")
+        for row in rows:
+            receipt = json.loads(row["response"])
+            if (isinstance(receipt, dict) and receipt.get("assignment_id") == assignment_id
+                    and receipt.get("workspace_id") == workspace_id and receipt.get("thread_id") == thread_id
+                    and receipt.get("turn_id") == turn_id):
+                yield receipt
 
     def _verify_worker_owner(self, assignment_id, worker_id, incarnation_id, generation):
         if self.db.execute(
@@ -777,11 +814,15 @@ class WorkerOperationStore:
                     "CREATE TABLE IF NOT EXISTS assignment_owners "
                     "(assignment_id TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation > 0))"
                 )
-                self.db.execute(
-                    "CREATE TABLE IF NOT EXISTS operations "
-                    "(operation_id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL, "
-                    "generation INTEGER NOT NULL, request_digest TEXT NOT NULL, response TEXT)"
-                )
+                operations = self.db.execute(
+                    "SELECT sql FROM sqlite_master WHERE name='operations' AND type='table'"
+                ).fetchone()
+                if operations is None:
+                    self.db.execute(_WORKER_OPERATIONS)
+                elif operations[0] == _DRAFT_WORKER_OPERATIONS:
+                    _upgrade_operation_key(self.db, "operations", _WORKER_OPERATIONS)
+                elif operations[0] != _WORKER_OPERATIONS:
+                    raise StoreError("incompatible worker operation schema")
                 self.db.execute("INSERT OR IGNORE INTO worker_identity VALUES (1,?)", (secrets.token_hex(32),))
                 self.store_id = self.db.execute("SELECT store_id FROM worker_identity WHERE singleton=1").fetchone()[0]
                 if not re.fullmatch(r"[0-9a-f]{64}", self.store_id):
@@ -828,16 +869,16 @@ class WorkerOperationStore:
     def status(self, operation_id, assignment_id, generation, request_digest):
         self._verify_generation(assignment_id, generation, establish=False)
         row = self.db.execute(
-            "SELECT assignment_id,generation,request_digest,response FROM operations WHERE operation_id=?",
-            (operation_id,),
+            "SELECT request_digest,response FROM operations WHERE assignment_id=? AND generation=? AND operation_id=?",
+            (assignment_id, generation, operation_id),
         ).fetchone()
         if row is None:
             return "absent", None
-        if row[:3] != (assignment_id, generation, request_digest):
+        if row[0] != request_digest:
             raise StoreError("worker operation binding changed")
-        if row[3] is None:
+        if row[1] is None:
             return "uncertain", None
-        return "completed", row[3]
+        return "completed", row[1]
 
     def finish(self, operation_id, assignment_id, generation, request_digest, response):
         if not isinstance(response, str):

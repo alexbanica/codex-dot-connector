@@ -1,6 +1,7 @@
 """Controller-only configuration and runtime secret loading."""
 
 import re
+import stat
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,12 +21,8 @@ class ControllerConfig:
     allowed_user_ids: frozenset[int]
     allowed_app_ids: frozenset[int] | None = None
     state_dir: Path = Path("/var/lib/connector")
-    socket_path: Path = Path("/run/codex-dot/worker.sock")
     poll_seconds: int = 15
     request_timeout: int = 10
-    reconcile_seconds: int = 60
-    shutdown_seconds: int = 30
-    v2_enabled: bool = False
     v3: "V3Config | None" = None
 
     @property
@@ -35,17 +32,13 @@ class ControllerConfig:
     def __post_init__(self) -> None:
         if self.v3 is None:
             object.__setattr__(self, "v3", V3Config())
-        if type(self.v2_enabled) is not bool:
-            raise ValueError("invalid_config")
-        if self.v2_enabled and (not self.allowed_user_ids or not all(map(_positive_id, self.allowed_user_ids))):
-            raise ValueError("invalid_config")
         if self.v3.enabled and (
             not self.allowed_app_ids
             or not self.v3.operator_user_ids <= self.allowed_user_ids
             or not self.v3.operator_app_ids <= self.allowed_app_ids
         ):
             raise ValueError("invalid_config")
-        if (self.v2_enabled or self.shares_reporter_identity) and (
+        if self.shares_reporter_identity and (
             not self.allowed_app_ids or not all(map(_positive_id, self.allowed_app_ids))
         ):
             raise ValueError("invalid_config")
@@ -80,10 +73,9 @@ class V3Config:
     grants: tuple[AssignmentGrantV3, ...] = ()
     workflow_bundle_dir: Path | None = None
     workflow_bundle_sha256: str | None = None
-    broker_socket_path: Path | None = None
-    worker_socket_path: Path | None = None
     workflow_revision: str | None = None
     queue_cutover: str | None = None
+    inference_provider_hosts: tuple[str, ...] = ()
     role_profiles: tuple[RoleProfileV3, ...] = ()
     max_assignments: int = 16
     max_live_sessions: int = 8
@@ -132,27 +124,32 @@ def load_controller_config(path="/etc/connector/config.toml"):
     limits = {
         "poll_seconds": (1, 300),
         "request_timeout": (1, 15),
-        "reconcile_seconds": (1, 600),
-        "shutdown_seconds": (1, 60),
     }
-    required = names.keys() | identifiers | {"allowed_user_ids"}
-    if not required <= raw.keys() or raw.keys() - required - limits.keys() - {"allowed_app_ids", "v2_enabled", "v3"}:
+    required = names.keys() | identifiers | {"v3"}
+    if not required <= raw.keys() or raw.keys() - required - limits.keys() :
         raise ValueError("invalid_config")
     for key, pattern in names.items():
         if not isinstance(raw[key], str) or re.fullmatch(pattern, raw[key]) is None:
             raise ValueError("invalid_config")
     if not all(_positive_id(raw[key]) for key in identifiers):
         raise ValueError("invalid_config")
-    raw["allowed_user_ids"] = _ids(raw["allowed_user_ids"])
-    if "allowed_app_ids" in raw:
-        raw["allowed_app_ids"] = _ids(raw["allowed_app_ids"])
     for key, (minimum, maximum) in limits.items():
         if key in raw and not (type(raw[key]) is int and minimum <= raw[key] <= maximum):
             raise ValueError("invalid_config")
     v3_raw = raw.pop("v3", None)
     raw["v3"] = _parse_v3(v3_raw)
+    raw["allowed_user_ids"] = raw["v3"].operator_user_ids
+    raw["allowed_app_ids"] = raw["v3"].operator_app_ids
     return ControllerConfig(**raw)
 
+
+
+def read_native_github_token(path="/run/secrets/github_token"):
+    source = Path(path)
+    info = source.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, 12001) or info.st_mode & 0o077:
+        raise ValueError("queue credential is not private")
+    return read_github_token(source)
 
 def read_github_token(path="/run/secrets/github_token"):
     with open(path, "rb") as stream:
@@ -164,13 +161,13 @@ def read_github_token(path="/run/secrets/github_token"):
 
 def _parse_v3(value):
     if value is None:
-        return V3Config()
+        raise ValueError("invalid_config")
     if not isinstance(value, dict):
         raise ValueError("invalid_config")
     allowed = {
         "enabled", "operator_user_ids", "operator_app_ids", "repositories", "grants",
-        "workflow_bundle_dir", "workflow_bundle_sha256", "broker_socket_path",
-        "worker_socket_path", "workflow_revision", "role_profiles", "queue_cutover",
+        "workflow_bundle_dir", "workflow_bundle_sha256",
+        "workflow_revision", "role_profiles", "queue_cutover", "inference_provider_hosts",
         "max_assignments", "max_live_sessions", "max_queue_size", "cpu_quota_millis",
         "memory_limit_mb", "process_limit", "runtime_limit_seconds", "disk_limit_mb",
         "output_limit_bytes", "pi_memory_limit_mb",
@@ -185,8 +182,6 @@ def _parse_v3(value):
     if enabled and (not user_ids or not app_ids):
         raise ValueError("invalid_config")
     bundle_dir = _absolute_path(value.get("workflow_bundle_dir"))
-    socket_path = _absolute_path(value.get("broker_socket_path"))
-    worker_socket_path = _absolute_path(value.get("worker_socket_path"))
     role_names = {
         "architect", "code-reviewer", "contract-reviewer", "default", "developer",
         "diagnostician", "documentation-writer", "explorer", "plan-readiness-reviewer",
@@ -219,14 +214,15 @@ def _parse_v3(value):
     bundle_digest = value.get("workflow_bundle_sha256")
     if bundle_digest is not None and (not isinstance(bundle_digest, str) or re.fullmatch(r"[0-9a-f]{64}", bundle_digest) is None):
         raise ValueError("invalid_config")
-    if enabled and (bundle_dir is None or socket_path is None or worker_socket_path is None
-                    or bundle_digest is None):
+    hosts = value.get("inference_provider_hosts", [])
+    if (not isinstance(hosts, list) or len(hosts) > 16
+            or any(not isinstance(host, str) or re.fullmatch(
+                r"[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]", host) is None for host in hosts)
+            or len(set(hosts)) != len(hosts)):
         raise ValueError("invalid_config")
-    if enabled and (
-        bundle_dir != Path("/var/lib/connector-v3-workflow")
-        or socket_path != Path("/run/codex-dot/repository-broker.sock")
-        or worker_socket_path != Path("/run/codex-dot/worker-v3.sock")
-    ):
+    if enabled and (bundle_dir != Path("/var/lib/connector-v3-workflow") or bundle_digest is None):
+        raise ValueError("invalid_config")
+    if not enabled or not hosts or configured_roles != {"explorer"}:
         raise ValueError("invalid_config")
 
     repository_rows = value.get("repositories", [])
@@ -322,19 +318,17 @@ def _parse_v3(value):
     if limits["max_live_sessions"] > limits["max_assignments"] or limits["max_assignments"] > limits["max_queue_size"]:
         raise ValueError("invalid_config")
     queue_cutover = value.get("queue_cutover")
-    if queue_cutover is not None:
-        issue_creation_time(queue_cutover)
+    issue_creation_time(queue_cutover)
     return V3Config(
         enabled=enabled,
         queue_cutover=queue_cutover,
+        inference_provider_hosts=tuple(hosts),
         operator_user_ids=user_ids,
         operator_app_ids=app_ids,
         repositories=tuple(repositories),
         grants=tuple(grants),
         workflow_bundle_dir=bundle_dir,
         workflow_bundle_sha256=bundle_digest,
-        broker_socket_path=socket_path,
-        worker_socket_path=worker_socket_path,
         workflow_revision=workflow_revision,
         role_profiles=tuple(role_profiles),
         **limits,

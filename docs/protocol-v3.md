@@ -1,10 +1,9 @@
 # V3 project assignment protocol
 
-V3 is a read-only profile. The controller requires verified broker and
-isolated worker readiness, then verifies the private queue and reporter
-identity before polling V3 commands. The V1 and V2 protocols retain their
-existing entry points. Project write, approval and publication commands
-are outside this profile.
+Beta5 accepts one active read-only Explorer assignment. The controller verifies
+the private queue and reporter, owns inference and forwards only authenticated
+typed reads to the credential-free worker. Historical [V1](protocol-v1.md) and
+[V2](protocol-v2.md) records are retained for audit and rollback.
 
 The V3 queue adapter is written to recognize ordinary issues with the title
 prefix `codex-dot-v3:` in a verified private repository. It independently
@@ -13,7 +12,9 @@ current issue content with provider evidence and rejects edits and renames.
 The command codec accepts bounded JSON objects defined by the
 [command schema](../schemas/v3/command.schema.json).
 
-A project assignment references a configured repository and the full starting
+The V3 schema accepts role names for compatibility with archived records.
+Beta5 admission authorizes only the Explorer role and rejects other roles
+without starting an assignment. A project assignment references a configured repository and the full starting
 commit. The assignment ID equals the assignment command ID. The operator grant
 binds that ID to the verified author and App, repository, commit, instruction
 digest, permitted role and actions.
@@ -25,14 +26,14 @@ digest, permitted role and actions.
   "command_id": "18357e3d-c1ba-41f0-a166-2623678f147d",
   "repository_id": "example-app",
   "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  "role": "code-reviewer",
+  "role": "explorer",
   "instruction": "Review the release notes for this revision."
 }
 ```
 
 The [versioned assignment event](../schemas/v3/event.schema.json) records the
 event ID, issue-local sequence, timestamp, assignment ID, configured repository
-ID, starting commit and observed state. In the draft ledger adapter, event IDs
+ID, starting commit and observed state. Event IDs
 and sequences are allocated in the ledger transaction. An uncertain effect
 keeps its reservation for recovery.
 
@@ -69,3 +70,13 @@ For a paginated snapshot text read, the byte limit bounds the returned UTF-8
 content. While the result reports truncation, pass its next_offset value as
 the offset for the next read. Use a limit of at least four bytes to accommodate
 any UTF-8 character.
+
+The durable queue cutoff excludes issues whose original creation time is at
+or before the configured UTC timestamp. The controller verifies REST and
+GraphQL creation identity and time before admission. Restart and edits do
+not renew eligibility.
+
+The controller and worker authenticate over private host-local Unix IPC.
+Requests and receipts identify the worker incarnation, assignment, generation,
+snapshot and operation. A repeated operation with a recorded result returns
+the same receipt. An uncertain operation is held for reconciliation.

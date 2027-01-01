@@ -1,7 +1,7 @@
 FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7
 ARG TARGETARCH
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates \
+    && apt-get install -y --no-install-recommends git ca-certificates iptables \
     && rm -rf /var/lib/apt/lists/*
 
 # SHA-256 digests from GitHub release asset metadata for rust-v0.180.0.
@@ -23,20 +23,15 @@ ENV PATH="/opt/codex/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN codex --version | grep -Fx 'codex-cli 0.180.0' \
     && groupadd -g 12000 connector \
     && useradd -M -u 12001 -g 12000 -d /tmp controller \
-    && useradd -M -u 12002 -g 12000 -d /tmp worker \
-    && useradd -M -u 12003 -g 12000 -d /tmp fetchbroker \
     && useradd -M -u 12004 -g 12000 -d /tmp projectworker \
-    && useradd -M -u 12005 -g 12000 -d /tmp projectinference \
-    && install -d -m 2770 -o 12002 -g 12000 /run/codex-dot \
-    && install -d -m 2750 -o 12005 -g 12000 /run/codex-dot-inference \
+    && groupadd -g 12005 projectinference \
+    && useradd -M -u 12005 -g 12005 -d /tmp projectinference \
     && install -d -m 0700 -o 12001 -g 12000 /var/lib/connector \
-    && install -d -m 0700 -o 12003 -g 12000 /var/lib/connector-v3-broker \
-    && install -d -m 2750 -o 12003 -g 12000 /var/lib/connector-v3-broker/snapshots \
-    && install -d -m 0700 -o 12004 -g 12000 /var/lib/connector-v3-workflow \
-    && install -d -m 0700 -o 12004 -g 12000 /var/lib/connector-v3-evidence \
-    && install -d -m 0700 -o 12002 -g 12000 /var/lib/codex /var/lib/probe \
-    && install -d -m 0500 -o 12005 -g 12000 /var/lib/connector-v3-inference/cwd \
-    && install -d -m 0700 -o 12005 -g 12000 /var/lib/codex-v3
+    && install -d -m 0700 -o 12001 -g 12000 /var/lib/connector-v3-workflow \
+    && install -d -m 0700 -o 12005 -g 12005 /var/lib/connector-native-inference/cwd \
+    && install -d -m 0700 -o 12004 -g 12000 /var/lib/connector-tools \
+    && install -d -m 2750 -o 12001 -g 12000 /run/codex-dot-native \
+    && install -d -m 0700 -o 12005 -g 12005 /var/lib/codex-v3
 WORKDIR /app
 COPY connector/ /app/connector/
-USER 12002:12000
+USER 12004:12000

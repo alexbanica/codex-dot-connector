@@ -5,9 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import signal
 import socket
-import socketserver
 import stat
 import subprocess
 import tempfile
@@ -16,19 +14,15 @@ from pathlib import Path
 
 from .adapters.app_server import AppServerError
 from .adapters.app_server_v3 import (
-    V3AppServer,
-    V3DynamicToolDispatcher,
     V3RoleSession,
     V3_OUTCOME_SCHEMA,
     load_beta5_explorer_policy,
-    load_role_policy,
 )
-from .adapters.repositories_v3 import WorkspaceSnapshot, install_transferred_snapshot, snapshot_content_digest
-from .adapters.runner_v3 import ConfinedSnapshotReader, SnapshotReader, restrict_worker_network
+from .adapters.repositories_v3 import RepositoryError, WorkspaceSnapshot, install_transferred_snapshot, snapshot_content_digest
+from .adapters.runner_v3 import ConfinedSnapshotReader, restrict_worker_network
 from .adapters.limits_v3 import (
-    INFERENCE_CPU_MILLIS, INFERENCE_MEMORY_MIB, INFERENCE_PROCESSES, MIB, cgroup_ceilings,
+    MIB, cgroup_ceilings,
 )
-from .adapters.workflow_v3 import verify_inventory
 
 _MAX_REQUEST = 24 * 1024
 _MAX_RESPONSE = 32 * 1024
@@ -135,65 +129,22 @@ class ToolEvidenceJournal:
 class ProjectWorker:
     """Serve one pinned role and immutable snapshot per request binding."""
 
-    def __init__(
-        self,
-        *,
-        workflow_home: Path,
-        snapshot_root: Path,
-        codex_executable: str = "codex",
-        profile_digest: str,
-        runtime_version: str = "codex-cli 0.180.0",
-        codex_home: Path | None = None,
-        allowed_roles: dict[str, str] | None = None,
-        grants: dict[str, tuple[str, str]] | None = None,
-        authorize=None,
-        runtime_limit_seconds: int = 3600,
-        output_limit_bytes: int = 1048576,
-        workflow_revision: str | None = None,
-        evidence_root: Path | None = None,
-        require_transferred_snapshots: bool = False,
-    ):
+    def __init__(self, *, workflow_home, snapshot_root, allowed_roles, grants, authorize,
+                 output_limit_bytes, evidence_root, **_):
         self.workflow_home = workflow_home.resolve(strict=True)
         self.snapshot_root = snapshot_root.resolve(strict=True)
-        self.require_transferred_snapshots = require_transferred_snapshots
-        self.tool_evidence = ToolEvidenceJournal(evidence_root or Path(os.environ.get(
-            "CODEX_DOT_V3_EVIDENCE_ROOT", "/var/lib/connector-v3-evidence",
-        )))
-        self.codex_executable = codex_executable
-        self.codex_home = (codex_home or Path(os.environ.get("CODEX_HOME", "/var/lib/codex"))).resolve()
-        self.profile_digest = profile_digest
-        self.runtime_version = runtime_version
-        self.allowed_roles = dict(allowed_roles or {})
-        self.grants = dict(grants or {})
+        self.allowed_roles = dict(allowed_roles)
+        self.grants = dict(grants)
         self.authorize = authorize
-        self.runtime_limit_seconds = runtime_limit_seconds
         self.output_limit_bytes = output_limit_bytes
-        self.workflow_revision = workflow_revision
-        self.inference_socket_path = Path(os.environ.get(
-            "CODEX_DOT_V3_INFERENCE_SOCKET", "/run/codex-dot-inference/app-server.sock",
-        ))
+        self.tool_evidence = ToolEvidenceJournal(evidence_root)
         self._lock = threading.RLock()
         self._sessions = {}
-        self._readers = {}
-        self._verified_runtime = None
-        self._timers = {}
 
     def _load_role(self, role):
-        role_file = self.workflow_home / "agents" / f"{role}.toml"
-        if self.require_transferred_snapshots:
-            if role != "explorer":
-                raise AppServerError("beta5 requires the Explorer role")
-            return load_beta5_explorer_policy(role_file)
-        return load_role_policy(role_file, role)
-
-    def _tool_reader(self, assignment_id, workspace, workspace_id):
-        if not self.require_transferred_snapshots:
-            return SnapshotReader(workspace, workspace_id)
-        repository_id, revision, _ = self._expected_workspace(assignment_id)
-        marker = workspace.with_name(workspace.name + ".content")
-        snapshot = WorkspaceSnapshot(workspace_id, workspace, revision, repository_id, "read", assignment_id,
-                                     marker.read_text(encoding="ascii"))
-        return ConfinedSnapshotReader(snapshot)
+        if role != "explorer":
+            raise AppServerError("beta5 requires the Explorer role")
+        return load_beta5_explorer_policy(self.workflow_home / "agents" / "explorer.toml")
 
     @staticmethod
     def _verify_confined_reader():
@@ -208,63 +159,6 @@ class ProjectWorker:
                     raise AppServerError("confined tool reader preflight failed")
             finally:
                 reader.close()
-
-    def readiness(self) -> dict:
-        isolation = self._read_isolation_profile()
-        if isolation is None:
-            return {"ready": False, "reason": "isolation_profile_unverified"}
-        try:
-            actual = subprocess.run(
-                [self.codex_executable, "--version"], check=True, capture_output=True,
-                text=True, timeout=5, env=self._environment(),
-            ).stdout.strip()
-            digest = verify_inventory(self.workflow_home / "skills", self.workflow_home / "agents")
-            source_marker = self.workflow_home / "workflow-revision"
-            if (self.workflow_revision is not None
-                    and (source_marker.is_symlink() or source_marker.read_text(encoding="ascii").strip()
-                         != self.workflow_revision)):
-                return {"ready": False, "reason": "workflow_revision_unverified"}
-            role_digests = {
-                role: self._load_role(role).definition_digest
-                for role in sorted(self.allowed_roles)
-            }
-            socket_info = self.inference_socket_path.stat()
-            runtime = (socket_info.st_dev, socket_info.st_ino, socket_info.st_ctime_ns, digest)
-            if runtime != self._verified_runtime:
-                if self.require_transferred_snapshots:
-                    self._verify_confined_reader()
-                with tempfile.TemporaryDirectory(prefix="v3-inference-check-") as directory:
-                    probe = V3AppServer(
-                        Path(directory), self.codex_executable,
-                        proxy_socket_path=self.inference_socket_path,
-                    )
-                    try:
-                        probe._ensure_started(10)
-                        if not role_digests:
-                            raise AppServerError("no pinned V3 role is enabled")
-                        role = sorted(role_digests)[0]
-                        policy = self._load_role(role)
-                        session = V3RoleSession(probe, Path(directory), policy, isolation_verified=True)
-                        session._verify_runtime_controls(10)
-                    finally:
-                        probe.shutdown()
-                self._verified_runtime = runtime
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            return {"ready": False, "reason": "runtime_or_workflow_unavailable"}
-        if actual != self.runtime_version or digest != self.profile_digest:
-            return {"ready": False, "reason": "runtime_or_workflow_pin_mismatch"}
-        return {
-            "ready": True,
-            "runtime_version": actual,
-            "workflow_digest": digest,
-            "workflow_revision": self.workflow_revision,
-            "runtime_limit_seconds": self.runtime_limit_seconds,
-            "output_limit_bytes": self.output_limit_bytes,
-            "isolation_profile": "v3-read-only-v1",
-            "capabilities": ["typed_file_list", "typed_file_read", "typed_text_search"],
-            "roles": role_digests,
-            "isolation_evidence": isolation,
-        }
 
     def request(self, data: dict) -> dict:
         if data == {"version": 3, "operation": "readiness"}:
@@ -299,25 +193,24 @@ class ProjectWorker:
                 policy = self._load_role(role)
                 if policy.definition_digest != self.allowed_roles[role]:
                     raise AppServerError("worker role digest mismatch")
-                app = V3AppServer(workspace, self.codex_executable, proxy_socket_path=self.inference_socket_path)
+                app = self._open_app(workspace)
                 session = V3RoleSession(
                     app, workspace, policy, isolation_verified=True,
                     tool_evidence=self.tool_evidence,
                     evidence_binding=(assignment, workspace_id, policy.definition_digest),
                 )
-                reader = self._tool_reader(assignment, workspace, workspace_id)
-                dispatcher = V3DynamicToolDispatcher(
-                    session, reader, authorize=lambda: self._authorized(assignment, role),
-                )
+                dispatcher, reader = self._open_dispatcher(session, assignment, role, workspace, workspace_id)
                 try:
                     thread_id = session.create(30)
                     app.register_v3_dispatcher(thread_id, dispatcher)
                 except BaseException:
-                    reader.close()
-                    app.shutdown()
+                    if reader is not None:
+                        reader.close()
+                    self._release_app(app)
                     raise
                 self._sessions[key] = (session, dispatcher, thread_id, policy.definition_digest)
-                self._readers[key] = reader
+                if reader is not None:
+                    raise AppServerError("controller must use remote tool forwarding")
                 return {"thread_id": thread_id, "role_digest": policy.definition_digest}
             if operation == "thread_reconcile":
                 if set(payload) != {"role"}:
@@ -341,12 +234,6 @@ class ProjectWorker:
                 turn_id = session.start_turn(payload["instruction"], V3_OUTCOME_SCHEMA, 30,
                                              dispatch_id=payload["dispatch_id"])
                 session.last_dispatch_id = payload["dispatch_id"]
-                if key in self._timers:
-                    self._timers.pop(key).cancel()
-                timer = threading.Timer(self.runtime_limit_seconds, session.server.shutdown)
-                timer.daemon = True
-                self._timers[key] = timer
-                timer.start()
                 return {"thread_id": thread_id, "turn_id": turn_id, "dispatch_id": payload["dispatch_id"],
                         "role_digest": digest}
             if operation == "turn_reconcile":
@@ -373,8 +260,6 @@ class ProjectWorker:
                 if payload["turn_id"] != session.turn_id:
                     raise ValueError("turn binding mismatch")
                 state = session.inspect_turn(30)
-                if state in {"completed", "failed", "interrupted"} and key in self._timers:
-                    self._timers.pop(key).cancel()
                 result = {"thread_id": thread_id, "turn_id": session.turn_id,
                           "role_digest": digest, "state": state}
                 if state == "completed":
@@ -388,7 +273,10 @@ class ProjectWorker:
             if operation == "turn_interrupt":
                 if set(payload) != {"role", "thread_id", "turn_id"}:
                     raise ValueError("invalid interrupt")
-                session, _, thread_id, digest = self._bound(key, payload["thread_id"])
+                session, _, thread_id, digest = self._bound_or_resume(
+                    key, assignment, workspace_id, workspace, payload["thread_id"], payload["role"],
+                    payload["turn_id"],
+                )
                 result = session.interrupt(payload["turn_id"], 30)
                 return {"thread_id": thread_id, "turn_id": payload["turn_id"],
                         "role_digest": digest, "interrupted": result}
@@ -398,7 +286,7 @@ class ProjectWorker:
         return self.authorize is None or self.authorize(assignment, role)
 
     def _find_dispatch(self, workspace, thread_id, dispatch_id):
-        app = V3AppServer(workspace, self.codex_executable, proxy_socket_path=self.inference_socket_path)
+        app = self._open_app(workspace)
         try:
             app._ensure_started(10)
             response = app.request("thread/read", {"threadId": thread_id, "includeTurns": True}, 10)
@@ -414,7 +302,7 @@ class ProjectWorker:
             ]
             return matches[0] if len(matches) == 1 and isinstance(matches[0], str) else None
         finally:
-            app.shutdown()
+            self._release_app(app)
 
     def _bound(self, key, thread_id):
         entry = self._sessions.get(key)
@@ -436,42 +324,27 @@ class ProjectWorker:
         policy = self._load_role(role)
         if policy.definition_digest != self.allowed_roles[role]:
             raise AppServerError("worker role digest mismatch")
-        app = V3AppServer(
-            workspace, self.codex_executable,
-            proxy_socket_path=self.inference_socket_path,
-        )
+        app = self._open_app(workspace)
         app._ensure_started(30)
         session = V3RoleSession(
             app, workspace, policy, isolation_verified=True,
             tool_evidence=self.tool_evidence,
             evidence_binding=(assignment_id, workspace_id, policy.definition_digest),
         )
-        reader = self._tool_reader(assignment_id, workspace, workspace_id)
+        dispatcher, reader = self._open_dispatcher(session, assignment_id, role, workspace, workspace_id)
         try:
             session.resume(thread_id, turn_id, policy.definition_digest, 30,
                            output_schema=V3_OUTCOME_SCHEMA)
         except BaseException:
-            reader.close()
-            app.shutdown()
+            if reader is not None:
+                reader.close()
+            self._release_app(app)
             raise
-        dispatcher = V3DynamicToolDispatcher(
-            session, reader, authorize=lambda: self._authorized(assignment_id, role),
-        )
         app.register_v3_dispatcher(thread_id, dispatcher)
         self._sessions[key] = (session, dispatcher, thread_id, policy.definition_digest)
-        self._readers[key] = reader
+        if reader is not None:
+            raise AppServerError("controller must use remote tool forwarding")
         return session, dispatcher, thread_id, policy.definition_digest
-
-    def accept_snapshot(self, assignment_id, metadata, stream):
-        repository_id, revision, expected = self._expected_workspace(assignment_id)
-        role = metadata["role"]
-        if (metadata["workspace_id"] != expected or metadata["repository_id"] != repository_id
-                or metadata["revision"] != revision or not isinstance(role, str)
-                or role not in self.allowed_roles or not self._authorized(assignment_id, role)):
-            raise ValueError("snapshot transfer authority or identity mismatch")
-        return install_transferred_snapshot(stream, self.snapshot_root, assignment_id=assignment_id,
-                                            repository_id=repository_id, revision=revision,
-                                            content_sha256=metadata["content_sha256"])
 
     def _expected_workspace(self, assignment_id):
         grant = self.grants.get(assignment_id)
@@ -482,269 +355,6 @@ class ProjectWorker:
             f"{assignment_id}\0{repository_id}\0{revision}".encode("utf-8"),
         ).hexdigest()
         return repository_id, revision, expected
-
-    def _workspace(self, assignment_id: str, workspace_id: str) -> Path:
-        _, revision, expected = self._expected_workspace(assignment_id)
-        if workspace_id != expected:
-            raise ValueError("snapshot binding mismatch")
-        path = self.snapshot_root / expected
-        if path.is_symlink() or not path.is_dir():
-            raise ValueError("snapshot is unavailable")
-        marker = path.with_name(path.name + ".commit")
-        if marker.is_symlink() or not marker.is_file() or marker.read_text(encoding="ascii") != revision:
-            raise ValueError("snapshot commit marker unavailable")
-        if (path / ".git").exists() or any(item.is_symlink() for item in path.rglob("*")):
-            raise ValueError("snapshot contains unsafe entries")
-        if any(item.stat().st_mode & 0o222 for item in (path, *path.rglob("*"))):
-            raise ValueError("snapshot is writable")
-        if self.require_transferred_snapshots:
-            content_marker = path.with_name(path.name + ".content")
-            if (content_marker.is_symlink() or not content_marker.is_file()
-                    or content_marker.read_text(encoding="ascii") != snapshot_content_digest(path)):
-                raise ValueError("snapshot content marker mismatch")
-        return path.resolve(strict=True)
-
-    def _read_isolation_profile(self) -> dict | None:
-        try:
-            status = Path("/proc/self/status").read_text()
-            cap_eff = next(line.split()[1] for line in status.splitlines() if line.startswith("CapEff:"))
-            no_new_privs = next(line.split()[1] for line in status.splitlines() if line.startswith("NoNewPrivs:"))
-            routes = Path("/proc/net/route").read_text().splitlines()[1:]
-            external_routes = [line for line in routes if line.split()[0] != "lo"]
-            interfaces = {path.name for path in Path("/sys/class/net").iterdir()}
-            socket_stat = self.inference_socket_path.lstat()
-            mounts = Path("/proc/self/mountinfo").read_text()
-            resources = cgroup_ceilings()
-        except (OSError, StopIteration, IndexError, ValueError):
-            return None
-        if (cap_eff != "0000000000000000" or no_new_privs != "1"
-                or external_routes or interfaces != {"lo"} or not stat.S_ISSOCK(socket_stat.st_mode)):
-            return None
-        read_only_roots = {}
-        for target in ("/", str(self.workflow_home), str(self.snapshot_root),
-                       str(self.inference_socket_path.parent)):
-            line = next((entry for entry in mounts.splitlines()
-                         if len(entry.split()) > 5 and entry.split()[4] == target), None)
-            if line is None or "ro" not in line.split()[5].split(","):
-                return None
-            read_only_roots[target] = "ro"
-        forbidden_credentials = {"GITHUB_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
-                                 "FORGEJO_REGISTRY_TOKEN", "GITHUB_TOKEN_FILE"}
-        if forbidden_credentials.intersection(os.environ):
-            return None
-        return {
-            "no_new_privileges": True,
-            "effective_capabilities": cap_eff,
-            "network_routes": "loopback_only",
-            "read_only_mounts": read_only_roots,
-            "inference_socket": str(self.inference_socket_path),
-            "app_server_turn_policy": "read-only sandbox verified on thread and every turn",
-            **resources,
-        }
-
-    def _environment(self):
-        return {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "HOME": os.environ.get("HOME", "/tmp"),
-        }
-
-
-def _peer_uid(connection: socket.socket) -> int:
-    if not hasattr(socket, "SO_PEERCRED"):
-        raise OSError("Unix peer credentials are unavailable")
-    raw = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-    if len(raw) != 12:
-        raise OSError("Unix peer credentials are invalid")
-    return int.from_bytes(raw[4:8], os.sys.byteorder, signed=True)
-
-
-class _Server(socketserver.ThreadingUnixStreamServer):
-    daemon_threads = True
-    request_queue_size = 8
-    block_on_close = False
-
-
-def serve(socket_path: Path, worker: ProjectWorker, stop: threading.Event,
-          controller_uid: int = 12001) -> None:
-    socket_path.parent.mkdir(parents=True, mode=0o2770, exist_ok=True)
-    if socket_path.exists() or socket_path.is_symlink():
-        raise RuntimeError("V3 worker socket already exists")
-    owner = worker
-
-    class Handler(socketserver.StreamRequestHandler):
-        timeout = 5
-
-        def handle(self):
-            if _peer_uid(self.connection) != controller_uid:
-                self._reply({"ok": False, "error": "unauthorized_peer"})
-                return
-            raw = self.rfile.readline(_MAX_REQUEST + 1)
-            if len(raw) > _MAX_REQUEST or not raw.endswith(b"\n"):
-                self._reply({"ok": False, "error": "invalid_request"})
-                return
-            try:
-                request = json.loads(raw)
-                result = owner.request(request)
-            except (ValueError, KeyError, TypeError, AppServerError, OSError):
-                self._reply({"ok": False, "error": "operation_failed"})
-                return
-            self._reply({"ok": True, "result": result})
-
-        def _reply(self, response):
-            encoded = json.dumps(response, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-            if len(encoded) > _MAX_RESPONSE:
-                encoded = b'{"ok":false,"error":"response_too_large"}'
-            self.wfile.write(encoded + b"\n")
-
-    server = _Server(str(socket_path), Handler)
-    os.chmod(socket_path, 0o660)
-    server.timeout = 0.5
-    try:
-        while not stop.is_set():
-            server.handle_request()
-    finally:
-        server.server_close()
-        socket_path.unlink(missing_ok=True)
-        for timer in worker._timers.values():
-            timer.cancel()
-        for reader in worker._readers.values():
-            reader.close()
-        for session, _, _, _ in worker._sessions.values():
-            session.server.shutdown()
-
-
-def main() -> None:
-    workflow = Path(os.environ["CODEX_DOT_V3_WORKFLOW_ROOT"])
-    snapshots = Path(os.environ["CODEX_DOT_V3_SNAPSHOT_ROOT"])
-    path = Path(os.environ["CODEX_DOT_V3_WORKER_SOCKET"])
-    digest = os.environ["CODEX_DOT_V3_WORKFLOW_DIGEST"]
-    from .config import load_controller_config
-    config_path = Path(os.environ.get("CONNECTOR_CONFIG", "/etc/connector/config.toml"))
-    config = load_controller_config(config_path)
-    if not config.v3.enabled:
-        raise RuntimeError("V3 worker configuration is disabled")
-    roles = {profile.role: profile.definition_sha256 for profile in config.v3.role_profiles}
-    grants = {grant.assignment_id: (grant.repository_id, grant.starting_commit)
-              for grant in config.v3.grants}
-    stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
-    if digest != config.v3.workflow_bundle_sha256:
-        raise RuntimeError("workflow digest environment differs from validated config")
-    def authorize(assignment, role):
-        try:
-            current = load_controller_config(config_path).v3
-            return (current.enabled and assignment in config.v3.grant_map
-                    and current.grant_map.get(assignment) == config.v3.grant_map[assignment]
-                    and role in config.v3.grant_map[assignment].permitted_roles
-                    and role in roles and current.role_profile_map.get(role) == config.v3.role_profile_map[role])
-        except (OSError, ValueError):
-            return False
-
-    serve(path, ProjectWorker(workflow_home=workflow, snapshot_root=snapshots,
-                              profile_digest=digest, allowed_roles=roles, grants=grants,
-                              authorize=authorize, runtime_limit_seconds=config.v3.runtime_limit_seconds,
-                              output_limit_bytes=config.v3.output_limit_bytes,
-                              workflow_revision=config.v3.workflow_revision), stop)
-
-
-if __name__ == "__main__":
-    main()
-
-
-class ProjectWorkerClient:
-    """Bounded controller client for the private V3 worker socket."""
-
-    def __init__(self, socket_path: Path, timeout: float = 10, *, expected_peer_uid: int = 12004):
-        self.socket_path = Path(socket_path)
-        self.timeout = timeout
-        self.expected_peer_uid = expected_peer_uid
-
-    def readiness(self, config) -> dict:
-        response = self._exchange({"version": 3, "operation": "readiness"})
-        result = response.get("result")
-        if not isinstance(result, dict) or result.get("ready") is not True:
-            return {"ready": False}
-        required = {
-            "ready": True,
-            "runtime_version": "codex-cli 0.180.0",
-            "workflow_digest": config.workflow_bundle_sha256,
-            "workflow_revision": config.workflow_revision,
-            "runtime_limit_seconds": config.runtime_limit_seconds,
-            "output_limit_bytes": config.output_limit_bytes,
-            "isolation_profile": "v3-read-only-v1",
-            "capabilities": ["typed_file_list", "typed_file_read", "typed_text_search"],
-        }
-        if any(result.get(key) != value for key, value in required.items()):
-            return {"ready": False}
-        roles = result.get("roles")
-        expected_roles = {role.role: role.definition_sha256 for role in config.role_profiles}
-        evidence = result.get("isolation_evidence")
-        if roles != expected_roles or not isinstance(evidence, dict):
-            return {"ready": False}
-        ceilings = {
-            "memory_limit_bytes": min(config.memory_limit_mb - INFERENCE_MEMORY_MIB, 512) * MIB,
-            "process_limit": config.process_limit - INFERENCE_PROCESSES,
-            "cpu_quota_millis": config.cpu_quota_millis - INFERENCE_CPU_MILLIS,
-        }
-        if any(type(evidence.get(name)) is not int or not 1 <= evidence[name] <= limit
-               for name, limit in ceilings.items()):
-            return {"ready": False}
-        return result
-
-    def request(self, assignment_id: str, workspace_id: str, operation: str, payload: dict) -> dict:
-        request = {
-            "version": 3,
-            "assignment_id": assignment_id,
-            "workspace_id": workspace_id,
-            "operation": operation,
-            "payload": payload,
-        }
-        response = self._exchange(request)
-        result = response.get("result")
-        if not isinstance(result, dict):
-            raise AppServerError("V3 worker returned an invalid response")
-        return result
-
-    def _exchange(self, request: dict) -> dict:
-        import socket
-        import re
-        body = json.dumps(request, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n"
-        if len(body) > _MAX_REQUEST:
-            raise AppServerError("V3 worker request exceeds limit")
-        if request.get("operation") != "readiness":
-            if (not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
-                                 request.get("assignment_id", ""))
-                    or not re.fullmatch(r"[0-9a-f]{64}", request.get("workspace_id", ""))):
-                raise AppServerError("invalid V3 worker request binding")
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        connection.settimeout(self.timeout)
-        try:
-            connection.connect(str(self.socket_path))
-            if not hasattr(socket, "SO_PEERCRED"):
-                raise AppServerError("worker peer authentication is unavailable")
-            import struct
-            credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-            _, peer_uid, _ = struct.unpack("3i", credentials)
-            if peer_uid != self.expected_peer_uid:
-                raise AppServerError("worker peer identity mismatch")
-            connection.sendall(body)
-            with connection.makefile("rb") as stream:
-                raw = stream.readline(_MAX_RESPONSE + 1)
-        except OSError as error:
-            raise AppServerError("V3 worker is unavailable") from error
-        finally:
-            connection.close()
-        if len(raw) > _MAX_RESPONSE or not raw.endswith(b"\n"):
-            raise AppServerError("invalid V3 worker response")
-        try:
-            response = json.loads(raw)
-        except (ValueError, RecursionError):
-            raise AppServerError("invalid V3 worker response") from None
-        if not isinstance(response, dict) or response.get("ok") is not True:
-            raise AppServerError("V3 worker rejected request")
-        return response
-
 
 class TypedToolWorker:
     """Worker-side execution for the credential-free, read-only service."""
@@ -812,6 +422,7 @@ def run_tool_worker(*, socket_path, worker_id, controller_uid, state_dir, stop):
     from uuid import uuid4
 
     from .adapters.ipc_v3 import V3IPCError, serve_worker_connection
+    from .adapters.store import StoreError
     from .adapters.store_v3 import WorkerOperationStore
 
     if controller_uid <= 0 or os.geteuid() in (0, controller_uid):
@@ -844,7 +455,7 @@ def run_tool_worker(*, socket_path, worker_id, controller_uid, state_dir, stop):
                                 invoke=worker.invoke, controller_uid=controller_uid,
                                 accept_snapshot=worker.accept_snapshot,
                             )
-                except (OSError, V3IPCError):
+                except (OSError, V3IPCError, RepositoryError, StoreError, ValueError):
                     stop.wait(1)
     finally:
         worker.close()
@@ -863,3 +474,145 @@ def _worker_isolation():
         and interfaces == {"lo"}
         and not forbidden.intersection(os.environ)
     )
+
+
+class ControllerProjectRuntime(ProjectWorker):
+    """Controller-owned provider sessions and worker-only assignment tools."""
+
+    def __init__(self, *, app, endpoint, **settings):
+        super().__init__(**settings)
+        self.app = app
+        self.endpoint = endpoint
+        self._transferred = set()
+
+    @staticmethod
+    def _worker_ready(evidence):
+        return (
+            evidence.get("ready") is True
+            and type(evidence.get("memory_limit_bytes")) is int
+            and 0 < evidence["memory_limit_bytes"] <= 6 * 1024 * MIB
+            and all(type(evidence.get(key)) is int and evidence[key] > 0
+                    for key in ("process_limit", "cpu_quota_millis"))
+        )
+
+    def readiness(self, _config=None):
+        try:
+            channel = self.endpoint.connected_worker()
+            if channel is None or not self._worker_ready(channel.readiness):
+                return {"ready": False}
+            if not self.app.ready(10):
+                return {"ready": False}
+            return {"ready": True}
+        except (OSError, RuntimeError, ValueError):
+            return {"ready": False}
+
+    def request(self, assignment_id, workspace_id, operation, payload):
+        if operation in {"thread_start", "turn_start"}:
+            role = payload.get("role")
+            if role != "explorer" or not self._authorized(assignment_id, role):
+                raise AppServerError("project grant is unavailable")
+            self._prepare_worker_snapshot(assignment_id, workspace_id, role)
+        reply = super().request({
+            "version": 3, "assignment_id": assignment_id, "workspace_id": workspace_id,
+            "operation": operation, "payload": payload,
+        })
+        if operation == "turn_inspect" and reply.get("state") == "completed":
+            outcome = reply.get("outcome")
+            if outcome is not None and outcome.get("kind") == "result":
+                if not self._verify_result_evidence(assignment_id, workspace_id, reply):
+                    return {key: ("failed" if key == "state" else value)
+                            for key, value in reply.items() if key != "outcome"}
+        return reply
+
+    def _verify_result_evidence(self, assignment_id, workspace_id, reply):
+        evidence = reply["outcome"].get("evidence", [])
+        receipts = list(self.endpoint.ledger.worker_tool_receipts(
+            assignment_id, workspace_id, reply["thread_id"], reply["turn_id"],
+        ))
+        return bool(evidence) and all(self._citation_supported(item, receipts) for item in evidence)
+
+    @staticmethod
+    def _citation_supported(item, receipts):
+        path = item["path"]
+        start, end = item.get("start_line"), item.get("end_line", item.get("start_line"))
+        pages = {}
+        for receipt in receipts:
+            result = receipt.get("result")
+            if not isinstance(result, dict):
+                continue
+            if receipt.get("tool") == "read_file" and result.get("path") == path:
+                if start is None:
+                    return True
+                offset, content = result.get("offset"), result.get("content")
+                if type(offset) is int and offset >= 0 and isinstance(content, str) and content:
+                    previous, previous_truncated = pages.get(offset, ("", True))
+                    truncated = bool(result.get("truncated"))
+                    if (len(content.encode("utf-8")), not truncated) > (
+                            len(previous.encode("utf-8")), not previous_truncated):
+                        pages[offset] = (content, truncated)
+            if receipt.get("tool") == "search_text" and (start is None or start == end):
+                if any(match.get("path") == path and (start is None or match.get("line") == start)
+                       for match in result.get("matches", ()) if isinstance(match, dict)):
+                    return True
+        offset, parts, truncated = 0, [], True
+        while offset in pages:
+            content, truncated = pages[offset]
+            parts.append(content)
+            offset += len(content.encode("utf-8"))
+            if not truncated:
+                break
+        if start is not None and parts:
+            text = "".join(parts)
+            if truncated and not text.endswith(("\n", "\r")):
+                return end < len(text.splitlines())
+            return end <= len(text.splitlines())
+        return False
+
+    def _prepare_worker_snapshot(self, assignment_id, workspace_id, role):
+        repository_id, revision, expected = self._expected_workspace(assignment_id)
+        if expected != workspace_id:
+            raise AppServerError("invalid controller snapshot binding")
+        channel = self.endpoint.connected_worker()
+        if channel is None:
+            raise AppServerError("assigned worker is unavailable")
+        key = (channel.worker_id, channel.incarnation_id, assignment_id, workspace_id)
+        if key in self._transferred:
+            return
+        path = self.snapshot_root / workspace_id
+        marker = path.with_name(workspace_id + ".commit")
+        if marker.is_symlink() or not marker.is_file() or marker.read_text(encoding="ascii") != revision:
+            raise AppServerError("controller snapshot commit is unverified")
+        snapshot = WorkspaceSnapshot(workspace_id, path, revision, repository_id, "read", assignment_id,
+                                     snapshot_content_digest(path))
+        self.endpoint.transfer_snapshot(snapshot, role=role, worker_ready=self._worker_ready)
+        self._transferred = {key}
+
+    def _workspace(self, assignment_id, workspace_id):
+        assignment = self.endpoint.ledger.assignment_record(assignment_id)
+        if assignment is None or assignment["workspace_id"] != workspace_id:
+            raise AppServerError("assignment workspace identity mismatch")
+        repository_id, revision = assignment["repository_id"], assignment["starting_commit"]
+        expected = hashlib.sha256(f"{assignment_id}\0{repository_id}\0{revision}".encode()).hexdigest()
+        if expected != workspace_id:
+            raise AppServerError("durable assignment workspace identity mismatch")
+        return self.app.workspace
+
+    def _open_app(self, workspace):
+        if workspace != self.app.workspace:
+            raise AppServerError("controller inference directory mismatch")
+        return self.app
+
+    def _open_dispatcher(self, session, assignment, role, workspace, workspace_id):
+        from .adapters.app_server_v3 import V3WorkerToolDispatcher
+
+        def forward(assignment_id, operation_id, payload):
+            return self.endpoint.forward_tool(
+                assignment_id, operation_id, payload, worker_ready=self._worker_ready,
+            )
+
+        dispatcher = V3WorkerToolDispatcher(session, forward, authorize=lambda: self._authorized(assignment, role))
+        return dispatcher, None
+
+    def _release_app(self, app):
+        # The controller supervisor owns this shared process.
+        pass
