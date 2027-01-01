@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "version": {"const": 3},
+    "producer": {"const": "codex-dot-connector-v3"},
+    "kind": {"const": "heartbeat"},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "expires_at": {"type": "string", "format": "date-time"},
+    "controller_ready": {"type": "boolean"},
+    "worker_ready": {"type": "boolean"},
+    "inference_ready": {"type": "boolean"},
+    "state": {"enum": ["idle", "busy", "degraded"]}
+  },
+  "required": ["version", "producer", "kind", "timestamp", "expires_at", "controller_ready",
+               "worker_ready", "inference_ready", "state"],
+  "additionalProperties": false
+}

@@ -1,5 +1,7 @@
 # Issue protocol version 1
 
+Archived protocol reference for the corresponding pre-beta5 image and state.
+
 ## Request
 
 The configured repository must be private and its numeric ID must match configuration before polling or reporting. An open issue is a candidate only when its title begins with `codex-dot-probe:`. The service checks that the issue is not a pull request and compares the numeric `user.id` returned by GitHub with the configured author ID allowlist. A deployment may also require the numeric ID in `performed_via_github_app` to match its configured app ID allowlist. These IDs identify the GitHub principals reported by the API. Without an app allowlist, the reporter ID must be outside the request-author allowlist. If the reporter ID is also an allowed request author, configuration requires a nonempty `allowed_app_ids` list. Every request in that configuration must match both allowlists. This rejects ordinary manually opened issues, including those from the shared user.

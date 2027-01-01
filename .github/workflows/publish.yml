@@ -57,8 +57,20 @@ jobs:
           GIT_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          metadata="$(mktemp)"
+          trap 'rm -f "$metadata"' EXIT
           docker buildx build \
             --file docker/Dockerfile \
             --platform linux/arm64 \
             --tag "forgejo.alexlab.nl/alexlab/codex-dot-connector:$GIT_TAG" \
+            --metadata-file "$metadata" \
             --push .
+          digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")"
+          source_sha="$(git rev-parse HEAD)"
+          {
+            printf '### Published image\n\n'
+            printf -- '- Tag `%s`\n' "$GIT_TAG"
+            printf -- '- Source commit `%s`\n' "$source_sha"
+            printf -- '- Buildx digest `%s`\n' "$digest"
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'Image tag=%s source=%s digest=%s\n' "$GIT_TAG" "$source_sha" "$digest"

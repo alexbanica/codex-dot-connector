@@ -133,7 +133,7 @@ class GitHubClient:
         """Return GraphQL original-content evidence joined to a REST node ID."""
         query = """query($owner:String!, $name:String!, $number:Int!) {
           repository(owner:$owner, name:$name) { issue(number:$number) {
-            id title body lastEditedAt
+            id title body lastEditedAt createdAt
             timelineItems(first:1, itemTypes:[RENAMED_TITLE_EVENT,REOPENED_EVENT]) { totalCount }
           } }
         }"""
